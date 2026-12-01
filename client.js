@@ -243,8 +243,6 @@ window.__ModuleLoader__.load({
       "hostPh": "选择主机…",
       "noHosts": "还没有可用主机。请先到设置页「远程主机」添加一台。",
       "home": "主目录",
-      "up": "上级",
-      "root": "根目录",
       "back": "返回",
       "retry": "重试",
       "use": "打开",
@@ -254,6 +252,13 @@ window.__ModuleLoader__.load({
       "emptyDir": "此文件夹为空",
       "filterPh": "输入文件夹名筛选…",
       "filterNone": "没有匹配项：{query}",
+      "root": "根目录",
+      "parent": "上一级",
+      "jumpPh": "输入绝对路径跳转，如 /data1/jiyifan",
+      "jumpBtn": "跳转",
+      "pathNotAbsolute": "请输入以 / 开头的绝对路径",
+      "pathNotAccessible": "路径不存在或不可访问：{path}",
+      "symlinkNotDir": "符号链接 {name} 不指向目录",
       "loadHostsFailed": "无法读取主机列表",
       "loadDirFailed": "无法读取远端文件夹",
       "placeholderFailed": "无法连接到此目录",
@@ -296,8 +301,6 @@ window.__ModuleLoader__.load({
       "hostPh": "Select a host…",
       "noHosts": "No hosts configured. Add one under Settings → Remote Hosts first.",
       "home": "Home",
-      "up": "Up",
-      "root": "Root",
       "back": "Back",
       "retry": "Retry",
       "use": "Open",
@@ -307,6 +310,13 @@ window.__ModuleLoader__.load({
       "emptyDir": "This folder is empty",
       "filterPh": "Type to filter folders…",
       "filterNone": "No match for \u201c{query}\u201d",
+      "root": "Root",
+      "parent": "Parent",
+      "jumpPh": "Jump to an absolute path, e.g. /data1/jiyifan",
+      "jumpBtn": "Jump",
+      "pathNotAbsolute": "Enter an absolute path starting with /",
+      "pathNotAccessible": "Path does not exist or is not accessible: {path}",
+      "symlinkNotDir": "Symlink {name} does not point to a directory",
       "loadHostsFailed": "Couldn’t load hosts",
       "loadDirFailed": "Couldn’t read the remote folder",
       "placeholderFailed": "Couldn’t connect to this folder",
@@ -1066,6 +1076,11 @@ window.__ModuleLoader__.load({
       ".dsh-remote-filter-input::placeholder{color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
       ".dsh-remote-filter-input:focus{border-color:var(--dsw-alias-state-business-primary,#3b82f6)}",
       ".dsh-remote-filter-input:disabled{opacity:.6}",
+      ".dsh-remote-jump{display:flex;gap:8px;flex:none;width:100%}",
+      ".dsh-remote-jump-input{flex:1;width:100%;height:30px;box-sizing:border-box;padding:0 10px;border:1px solid var(--dsw-alias-border-l2,#36373b);border-radius:8px;background:var(--dsw-alias-bg-layer-1,#1c1d21);color:var(--dsw-alias-label-primary,#e6e6e6);font-size:13px;line-height:18px;outline:none}",
+      ".dsh-remote-jump-input::placeholder{color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
+      ".dsh-remote-jump-input:focus{border-color:var(--dsw-alias-state-business-primary,#3b82f6)}",
+      ".dsh-remote-jump-input:disabled{opacity:.6}",
 ".dsh-remote-error{display:flex;align-items:flex-start;gap:6px;padding:8px 10px;border-radius:10px;color:var(--dsw-alias-state-error-primary,#ef4444);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 12%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-state-error-primary,#ef4444) 30%,transparent);font-size:12px;line-height:16px;word-break:break-word}",
       ".dsh-remote-actions{display:flex;justify-content:flex-end;gap:8px}",
       ".dsh-flow{display:flex;flex-direction:column;gap:10px;min-height:0}",
@@ -2011,6 +2026,7 @@ window.__ModuleLoader__.load({
       var ssh = {
         listHosts: props.listHosts,
         listRemoteDir: props.listRemoteDir,
+        statRemote: props.statRemote,
         resolveRemoteHome: props.resolveRemoteHome,
         createPlaceholder: props.createPlaceholder,
         trustHostKey: props.trustHostKey,
@@ -2092,6 +2108,13 @@ window.__ModuleLoader__.load({
       var filter = filterState[0];
       var setFilter = filterState[1];
       var filterRef = React.useRef(null);
+      // Absolute-path jump box: typing e.g. /data1/jiyifan and pressing Enter
+      // (or clicking 跳转) verifies the path on the remote SSH filesystem and
+      // navigates there — the filter box above only narrows the current listing.
+      var jumpState = React.useState('');
+      var jumpPath = jumpState[0];
+      var setJumpPath = jumpState[1];
+      var jumpRef = React.useRef(null);
 
       // Unified call into the injected remote method: a synchronous throw or a
       // returned promise both converge to a promise.
@@ -2242,9 +2265,21 @@ window.__ModuleLoader__.load({
         startBrowse(id);
       }
       function enterDir(entry) {
-        if (!entry || entry.type !== 'dir' || loading || adopting || busy || !cwd) return;
+        if (!entry || loading || adopting || busy || !cwd) return;
         var next = stack.concat([cwd]);
-        listInto(hostId, (cwd.endsWith('/') ? cwd : cwd + '/') + entry.name, next);
+        var target = (cwd.endsWith('/') ? cwd : cwd + '/') + entry.name;
+        if (entry.type === 'dir') {
+          listInto(hostId, target, next);
+        } else if (entry.type === 'link') {
+          // Symlink: verify through the remote SSH filesystem that it points at
+          // a directory before entering it (SFTP stat follows the link).
+          setLoading(true);
+          setError(null);
+          probeRemoteDir(hostId, target, next, function (msg) {
+            setLoading(false);
+            setError(msg || t('symlinkNotDir', { name: entry.name }));
+          });
+        }
       }
       function goBack() {
         if (stack.length === 0 || loading || adopting) return;
@@ -2255,23 +2290,70 @@ window.__ModuleLoader__.load({
         if (loading || adopting) return;
         startBrowse(hostId);
       }
-      // Remote paths are POSIX. Home is only the starting point: without these the
-      // browser could never leave the remote $HOME subtree (e.g. /data, /srv).
+      // The parent of a remote path ('/' stays '/', '/a' → '/', '/a/b' → '/a').
       function parentOf(path) {
-        var value = String(path || '/').replace(/\/+$/, '');
-        if (value === '') return '/';
-        var cut = value.lastIndexOf('/');
-        return cut <= 0 ? '/' : value.slice(0, cut);
+        var p = String(path || '').replace(/\/+$/, '');
+        if (p === '') return '/';
+        var parts = p.split('/');
+        parts.pop();
+        return parts.join('/') || '/';
       }
-      function goUp() {
-        if (!cwd || cwd === '/' || loading || adopting || busy) return;
+      // Root button: browse / directly, unrestricted by the login home directory.
+      function goRoot() {
+        if (loading || adopting || busy) return;
+        listInto(hostId, '/', []);
+      }
+      // Parent button: navigate to the real parent directory of cwd (not the
+      // browse history stack), keeping the stack consistent for Back.
+      function goParent() {
+        if (loading || adopting || busy || !cwd) return;
         var parent = parentOf(cwd);
-        if (parent === cwd) return;
+        if (parent === cwd) { listInto(hostId, cwd, stack); return; }
         listInto(hostId, parent, stack.concat([cwd]));
       }
-      function goRoot() {
-        if (!cwd || cwd === '/' || loading || adopting || busy) return;
-        listInto(hostId, '/', []);
+      // Verify a remote path via the remote SSH filesystem (statRemote → SFTP/exec
+      // stat): exists AND is an accessible directory. On success enter the path;
+      // on failure report why through onMissing. TOFU first-connection hits the
+      // trust dialog and retries after trusting.
+      function probeRemoteDir(host, path, history, onMissing) {
+        var gen = props.generationRef.current;
+        call('statRemote', host, path).then(function (response) {
+          if (gen !== props.generationRef.current) return;
+          var hki = hostKeyInfoOf(response);
+          if (hki) {
+            openTrust({ hostId: host, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { probeRemoteDir(host, path, history, onMissing); } });
+            return;
+          }
+          if (!response || !response.ok) {
+            onMissing(remoteResponseError(response, t('loadDirFailed') + ': ' + path));
+            return;
+          }
+          var st = unwrapRemoteResponse(response);
+          if (st && st.type === 'directory') {
+            listInto(host, path, history);
+          } else {
+            onMissing(t('pathNotAccessible', { path: path }));
+          }
+        }, function (err) {
+          if (gen !== props.generationRef.current) return;
+          onMissing(messageOf(err));
+        });
+      }
+      // Absolute-path jump: only accepts paths starting with '/'; the remote
+      // filesystem check runs before any navigation happens.
+      function jumpToPath() {
+        var raw = String(jumpPath || '').trim();
+        if (!raw || loading || adopting || busy) return;
+        if (raw.charAt(0) !== '/') {
+          setError(t('pathNotAbsolute'));
+          return;
+        }
+        setLoading(true);
+        setError(null);
+        probeRemoteDir(hostId, raw, [], function (msg) {
+          setLoading(false);
+          setError(msg);
+        });
       }
       function retry() {
         if (cwd && !loading && !adopting) listInto(hostId, cwd, stack);
@@ -2387,7 +2469,7 @@ window.__ModuleLoader__.load({
               filter.trim() ? t('filterNone', { query: filter.trim() }) : t('emptyDir')));
         } else {
           rows = React.createElement('div', { className: 'dsh-remote-list' }, visible.map(function (entry) {
-            var isDir = entry.type === 'dir';
+            var isDir = entry.type === 'dir' || entry.type === 'link'; // a link may point at a directory
             var inner = isDir
               ? React.createElement(React.Fragment, null,
                   React.createElement(IconFolderCloseRegular, { size: 14 }),
@@ -2399,7 +2481,7 @@ window.__ModuleLoader__.load({
               className: 'dsh-remote-row' + (isDir ? '' : ' dsh-remote-row-file'),
               disabled: isDir ? (loading || adopting || busy) : undefined,
               onClick: isDir ? function () { enterDir(entry); } : undefined,
-              title: entry.name + (entry.size !== undefined ? ' · ' + entry.size + ' B' : '')
+              title: (entry.type === 'link' ? entry.name + ' · symlink' : entry.name) + (entry.size !== undefined ? ' · ' + entry.size + ' B' : '')
             }, inner);
           }));
         }
@@ -2427,8 +2509,8 @@ window.__ModuleLoader__.load({
         var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
           hostSwitcher,
           React.createElement('span', { className: 'dsh-remote-path', title: cwd }, cwd),
-          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy || !cwd || cwd === '/', onClick: goUp }, t('up')),
-          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy || !cwd || cwd === '/', onClick: goRoot }, t('root')),
+          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy, onClick: goRoot }, t('root')),
+          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: !cwd || loading || adopting || busy, onClick: goParent }, t('parent')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting, onClick: goHome }, t('home')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: stack.length === 0 || loading || adopting, onClick: goBack }, t('back'))
         );
@@ -2465,6 +2547,35 @@ window.__ModuleLoader__.load({
             }
           })
         );
+        // Absolute-path jump box: Enter (or the 跳转 button) verifies the path on
+        // the remote SSH filesystem and navigates there — reaching paths outside
+        // the home directory that browsing alone could not get to.
+        var jumpInput = React.createElement('div', { className: 'dsh-remote-jump' },
+          React.createElement('input', {
+            ref: jumpRef,
+            type: 'text',
+            value: jumpPath,
+            className: 'dsh-remote-jump-input',
+            placeholder: t('jumpPh'),
+            autoComplete: 'off',
+            autoCorrect: 'off',
+            spellCheck: false,
+            disabled: loading || adopting || busy,
+            onChange: function (event) { setJumpPath(event.target.value); },
+            onKeyDown: function (event) {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                jumpToPath();
+              }
+            }
+          }),
+          React.createElement(Button, {
+            variant: 'outline',
+            size: 'sm',
+            disabled: loading || adopting || busy || !String(jumpPath || '').trim(),
+            onClick: jumpToPath
+          }, t('jumpBtn'))
+        );
         body = React.createElement('div', { className: 'dsh-remote-browse' },
           pathBar,
           // Capability hint: a small line during directory browsing (falls back to
@@ -2472,6 +2583,7 @@ window.__ModuleLoader__.load({
           // (--dsw-alias-label-tertiary).
           React.createElement('div', { className: 'dsh-remote-hint' }, t('capHint', { host: curHostTitle || hostId })),
           filterInput,
+          jumpInput,
           rows,
           loading ? React.createElement('div', { className: 'dsh-remote-hint' }, t('loading')) : null,
           errorNode,
@@ -2627,6 +2739,7 @@ window.__ModuleLoader__.load({
           adoptingRef: adoptingRef,
           listHosts: props.listHosts,
           listRemoteDir: props.listRemoteDir,
+          statRemote: props.statRemote,
           resolveRemoteHome: props.resolveRemoteHome,
           createPlaceholder: props.createPlaceholder,
           trustHostKey: props.trustHostKey,
@@ -3371,6 +3484,7 @@ window.__ModuleLoader__.load({
         return {
           listHosts: remoteCall('listHosts'),
           listRemoteDir: remoteCall('listRemoteDir'),
+          statRemote: remoteCall('statRemote'),
           resolveRemoteHome: remoteCall('resolveRemoteHome'),
           createPlaceholder: remoteCall('createPlaceholder'),
           trustHostKey: remoteCall('trustHostKey'),
