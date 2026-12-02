@@ -37,6 +37,7 @@ An independent, DSH 0.2-native continuation of
 | **Config import** | Scans `~/.ssh/config` (+ `config.d`, `Include`) and imports in bulk; entries without a `User` are flagged instead of silently broken. |
 | **Seven routed tools** | `bash`, `read`, `write`, `edit`, `read_image`, `glob`, `grep` — same schemas, executed over SSH. |
 | **Remote workspaces** | Browse a remote directory, pick it, get a local placeholder workspace; deleting the workspace cleans the placeholder up. |
+| **Directory picker fixes** | Browse outside the home directory: jump to any absolute path (Enter, verified against the remote filesystem), a root (`/`) button, a parent-directory button, and symlinks that point at directories are clickable. |
 | **Uploads** | Attaching a file in a remote workspace writes the bytes into the remote directory (collision-safe names) while keeping the message attachment card. |
 | **UI parity** | The Files sidebar lists/previews the remote tree over SFTP, and the Terminal panel opens a remote shell (`ssh -tt`), reusing the official terminal for resize/scrollback. |
 | **Background jobs** | `run_in_background` plus `job_list` / `job_output` / `job_kill` run on the remote host. |
@@ -45,6 +46,23 @@ An independent, DSH 0.2-native continuation of
 | **Resilient transport** | Connection pool with reconnect, atomic remote writes, SFTP → `exec`+base64 fallback. |
 
 ![Empty state with import](./docs/images/empty.png)
+
+### Directory picker fixes
+
+The remote directory picker used to start in the login home and only let you
+filter the current listing, so paths outside the home directory (e.g.
+`/data1/...`) were unreachable. It now:
+
+- jumps to any absolute path typed into the jump box (Enter or the *Jump*
+  button) — the path is verified against the remote SSH filesystem first, and
+  non-existent or non-directory paths are reported instead of entered;
+- offers a root (`/`) button, so browsing starts wherever you like;
+- offers a parent-directory button that navigates to the real parent of the
+  current path (not the browse-history back step);
+- treats symlinks that resolve to directories as folders — clicking one
+  verifies it through a remote stat before entering.
+
+Everything else about SSH workspaces is unchanged.
 
 ## Requirements
 
