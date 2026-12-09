@@ -132,7 +132,7 @@ src/workspace/        router.js（占位路径）、placeholder.js
 src/jobs.js           远端后台任务
 src/policy.js         sandbox 围栏
 src/compat/           UI 桥接：右栏 Files / 终端
-test/                 338 个单元测试（node:test）
+test/                 339 个单元测试（node:test）
 ```
 
 主机以记录形式存于 `dsh_ssh_hosts` storage domain

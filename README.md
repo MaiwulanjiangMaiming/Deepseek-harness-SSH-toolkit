@@ -150,7 +150,7 @@ src/workspace/        router.js (placeholder paths), placeholder.js
 src/jobs.js           remote background jobs
 src/policy.js         sandbox fence
 src/compat/           UI bridge: remote Files sidebar + terminal
-test/                 338 unit tests (node:test)
+test/                 339 unit tests (node:test)
 ```
 
 Hosts are stored as records in the `dsh_ssh_hosts` storage domain
