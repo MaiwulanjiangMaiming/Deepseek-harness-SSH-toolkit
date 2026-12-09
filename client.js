@@ -243,6 +243,8 @@ window.__ModuleLoader__.load({
       "hostPh": "选择主机…",
       "noHosts": "还没有可用主机。请先到设置页「远程主机」添加一台。",
       "home": "主目录",
+      "up": "上级",
+      "root": "根目录",
       "back": "返回",
       "retry": "重试",
       "use": "打开",
@@ -294,6 +296,8 @@ window.__ModuleLoader__.load({
       "hostPh": "Select a host…",
       "noHosts": "No hosts configured. Add one under Settings → Remote Hosts first.",
       "home": "Home",
+      "up": "Up",
+      "root": "Root",
       "back": "Back",
       "retry": "Retry",
       "use": "Open",
@@ -1787,9 +1791,34 @@ window.__ModuleLoader__.load({
         return function () { supersede(); };
       }, []);
 
+      // Parent of a local path without relying on the host's crumbs: some
+      // composed pickers return entries only, and the fallback also covers
+      // Windows separators. null at a filesystem root.
+      function parentOfLocal(path) {
+        var value = String(path || '');
+        if (value === '') return null;
+        var trimmed = value.replace(/[\\/]+$/, '');
+        if (trimmed === '') return null; // already "/"
+        if (/^[A-Za-z]:$/.test(trimmed)) return null; // "C:" drive root
+        var cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        if (cut < 0) return null;
+        var parent = trimmed.slice(0, cut);
+        if (parent === '') return '/';
+        if (/^[A-Za-z]:$/.test(parent)) return parent + (trimmed.charAt(cut) || '/');
+        return parent;
+      }
+      function upTargetOf() {
+        if (crumbs.length >= 2) {
+          var crumb = crumbs[crumbs.length - 2];
+          if (crumb && typeof crumb.path === 'string' && crumb.path) return crumb.path;
+        }
+        return parentOfLocal(cwd);
+      }
       function goUp() {
-        if (!cwd || loading || busy || crumbs.length < 2) return;
-        list(crumbs[crumbs.length - 2].path);
+        if (!cwd || loading || busy) return;
+        var target = upTargetOf();
+        if (!target || target === cwd) return;
+        list(target);
       }
       function goHome() {
         if (loading || busy) return;
@@ -1900,10 +1929,11 @@ window.__ModuleLoader__.load({
             React.createElement('span', { className: 'dsh-remote-row-name' }, entry.name)));
         }));
       }
+      var upTarget = upTargetOf();
       var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
         React.createElement('span', { className: 'dsh-remote-path', title: cwd || home }, cwd || home),
         React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || busy, onClick: goHome }, t('local.home')),
-        React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || busy || crumbs.length < 2, onClick: goUp }, t('local.up')),
+        React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || busy || !upTarget || upTarget === cwd, onClick: goUp }, t('local.up')),
         React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: !cwd || loading || busy, onClick: toggleNewFolder }, t('local.newFolder'))
       );
       var errorNode = error ? React.createElement(StatusNote, {
@@ -2225,6 +2255,24 @@ window.__ModuleLoader__.load({
         if (loading || adopting) return;
         startBrowse(hostId);
       }
+      // Remote paths are POSIX. Home is only the starting point: without these the
+      // browser could never leave the remote $HOME subtree (e.g. /data, /srv).
+      function parentOf(path) {
+        var value = String(path || '/').replace(/\/+$/, '');
+        if (value === '') return '/';
+        var cut = value.lastIndexOf('/');
+        return cut <= 0 ? '/' : value.slice(0, cut);
+      }
+      function goUp() {
+        if (!cwd || cwd === '/' || loading || adopting || busy) return;
+        var parent = parentOf(cwd);
+        if (parent === cwd) return;
+        listInto(hostId, parent, stack.concat([cwd]));
+      }
+      function goRoot() {
+        if (!cwd || cwd === '/' || loading || adopting || busy) return;
+        listInto(hostId, '/', []);
+      }
       function retry() {
         if (cwd && !loading && !adopting) listInto(hostId, cwd, stack);
       }
@@ -2379,6 +2427,8 @@ window.__ModuleLoader__.load({
         var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
           hostSwitcher,
           React.createElement('span', { className: 'dsh-remote-path', title: cwd }, cwd),
+          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy || !cwd || cwd === '/', onClick: goUp }, t('up')),
+          React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy || !cwd || cwd === '/', onClick: goRoot }, t('root')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting, onClick: goHome }, t('home')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: stack.length === 0 || loading || adopting, onClick: goBack }, t('back'))
         );

@@ -86,6 +86,10 @@ assert.ok(
 );
 assert.ok(code.includes('ctx.slots.inject("conversation.hero.workspace.directoryFlow"'), 'nested slots.inject pattern expected for hero hole');
 assert.ok(code.includes('ctx.slots.inject("sidebar.workspaces.directoryFlow"'), 'nested slots.inject pattern expected for sidebar hole');
+// The remote browser must leave the remote $HOME subtree: it starts at home, so
+// without parent/root navigation /data, /srv, /opt are unreachable.
+assert.ok(code.includes('function goRoot()'), 'remote picker must offer root navigation');
+assert.ok(code.includes('function parentOfLocal('), 'local picker must compute a parent path without relying on host crumbs');
 assert.ok(code.includes('ctx.locale.register("workspace.ssh"'), 'workspace.ssh locale must be registered');
 // Jump host / ProxyCommand must be sent even when empty: the host merge reads an
 // explicit '' as "clear", while a missing key keeps the stored value. Omitting
