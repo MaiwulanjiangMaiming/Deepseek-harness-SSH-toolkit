@@ -1064,7 +1064,10 @@ window.__ModuleLoader__.load({
       ".dsh-remote-hint{font-size:11px;line-height:14px;color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
       ".dsh-remote-pathbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}",
       ".dsh-remote-hostswitch{flex:none;min-width:180px;max-width:220px}",
-      ".dsh-remote-path{flex:1;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary,#b8b8b8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}",
+      // The current path is too important to share a row with the host pill and
+      // navigation buttons: on narrow dialogs it was squeezed behind them.
+      ".dsh-remote-pathline{display:flex;width:100%;min-width:0}",
+      ".dsh-remote-path{flex:1;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary,#b8b8b8);overflow-wrap:anywhere;white-space:normal;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}",
       ".dsh-remote-list{display:flex;flex-direction:column;gap:2px;width:100%;height:240px;box-sizing:border-box;overflow-y:auto;overflow-x:hidden}",
       ".dsh-remote-row{display:flex;align-items:center;gap:8px;width:100%;min-width:0;box-sizing:border-box;padding:6px 8px;border:none;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary,#e6e6e6);font-size:13px;line-height:18px;text-align:left;cursor:pointer}",
       ".dsh-remote-row:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2,#232529)}",
@@ -1946,10 +1949,12 @@ window.__ModuleLoader__.load({
       }
       var upTarget = upTargetOf();
       var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
-        React.createElement('span', { className: 'dsh-remote-path', title: cwd || home }, cwd || home),
         React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || busy, onClick: goHome }, t('local.home')),
         React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || busy || !upTarget || upTarget === cwd, onClick: goUp }, t('local.up')),
         React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: !cwd || loading || busy, onClick: toggleNewFolder }, t('local.newFolder'))
+      );
+      var pathLine = React.createElement('div', { className: 'dsh-remote-pathline' },
+        React.createElement('span', { className: 'dsh-remote-path', title: cwd || home }, cwd || home)
       );
       var errorNode = error ? React.createElement(StatusNote, {
         state: 'error',
@@ -1998,6 +2003,7 @@ window.__ModuleLoader__.load({
       }
       return React.createElement('div', { className: 'dsh-remote-browse' },
         pathBar,
+        pathLine,
         rows,
         loading ? React.createElement('div', { className: 'dsh-remote-hint' }, t('local.loading')) : null,
         errorNode,
@@ -2508,11 +2514,13 @@ window.__ModuleLoader__.load({
         }
         var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
           hostSwitcher,
-          React.createElement('span', { className: 'dsh-remote-path', title: cwd }, cwd),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting || busy, onClick: goRoot }, t('root')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: !cwd || loading || adopting || busy, onClick: goParent }, t('parent')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: loading || adopting, onClick: goHome }, t('home')),
           React.createElement(Button, { variant: 'ghost', size: 'sm', disabled: stack.length === 0 || loading || adopting, onClick: goBack }, t('back'))
+        );
+        var pathLine = React.createElement('div', { className: 'dsh-remote-pathline' },
+          React.createElement('span', { className: 'dsh-remote-path', title: cwd }, cwd)
         );
         var errorNode = error ? React.createElement(StatusNote, {
           state: 'error',
@@ -2578,6 +2586,7 @@ window.__ModuleLoader__.load({
         );
         body = React.createElement('div', { className: 'dsh-remote-browse' },
           pathBar,
+          pathLine,
           // Capability hint: a small line during directory browsing (falls back to
           // hostId when the host title is missing); reuses the .dsh-remote-hint style
           // (--dsw-alias-label-tertiary).
