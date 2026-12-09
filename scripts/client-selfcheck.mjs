@@ -89,6 +89,11 @@ assert.ok(code.includes('ctx.slots.inject("sidebar.workspaces.directoryFlow"'), 
 // The remote browser must leave the remote $HOME subtree: it starts at home, so
 // without parent/root navigation /data, /srv, /opt are unreachable.
 assert.ok(code.includes('function goRoot()'), 'remote picker must offer root navigation');
+assert.ok(code.includes('function jumpToPath()'), 'remote picker must expose an absolute-path jump');
+assert.ok(
+  code.includes("statRemote: remoteCall('statRemote')"),
+  'the absolute-path jump must verify paths through ssh/statRemote before navigating',
+);
 assert.ok(code.includes('function parentOfLocal('), 'local picker must compute a parent path without relying on host crumbs');
 assert.ok(code.includes('ctx.locale.register("workspace.ssh"'), 'workspace.ssh locale must be registered');
 // Jump host / ProxyCommand must be sent even when empty: the host merge reads an
