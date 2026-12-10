@@ -1,139 +1,149 @@
 # DeepSeek Harness SSH Toolkit
 
+[![CI](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit)](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/releases/latest)
+[![license](https://img.shields.io/github/license/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit)](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/blob/main/LICENSE)
+
+Run DeepSeek Harness on a remote machine over SSH. Pick a folder there as the
+workspace, and every tool call (shell, read, write, search) runs on that
+host. DSH itself stays on your laptop.
+
 [English](./README.md) · [中文](./README.zh.md)
-
-Run DeepSeek Harness sessions on a remote machine over SSH. Pick any folder on
-that machine as a workspace, and every shell / file / search tool call executes
-there instead of on your laptop.
-
-An independent, DSH 0.2-native continuation of
-[dsh-ssh/dsh-ssh](https://github.com/dsh-ssh/dsh-ssh) — see
-[CREDITS](./CREDITS.md). Not a mirror of upstream commits.
 
 ![SSH settings page](./docs/images/settings.png)
 
-## Why this one
+**Contents:** [Highlights](#highlights) · [Quick start](#quick-start) ·
+[Usage](#usage) · [Install](#install) · [How it works](#how-it-works) ·
+[Limitations](#known-limitations) · [Troubleshooting](#troubleshooting) ·
+[Development](#development) · [Contributing](#contributing)
 
-- **Works on current DSH (0.2.x).** Hosts live in a real storage domain, the
-  client uses the 0.2 Typert + primitives contracts, and the settings page is
-  built from the current component set.
-- **Import the hosts you already have.** The scanner reads `~/.ssh/config`,
-  `~/.ssh/config.d/*` and `Include` chains — the same file VS Code Remote-SSH
-  uses — and imports user, port and key path in one click.
-- **One package, no monorepo.** Host code, client bundle, tests and docs in a
-  small, navigable tree.
-- **Same-name tools, zero prompt surgery.** `bash`, `read`, `write`, `edit`,
-  `read_image`, `glob` and `grep` keep their official names and arguments;
-  routing depends only on the session's cwd.
+## Highlights
 
-## Features
+- **Remote workspaces, not just remote shells.** The agent's `bash`, file and
+  search calls run on the host; the Files sidebar, Terminal, uploads and
+  background jobs follow the same workspace.
+- **Bring your SSH config.** Import `~/.ssh/config` (including `config.d` and
+  `Include`), use `ProxyJump` chains or `ProxyCommand`, and confirm host keys on
+  first connection.
+- **No prompt surgery.** The seven tools keep their official names and
+  schemas; routing depends only on the session workspace. Sandbox modes behave
+  the same as local.
+- **Built for current DSH.** Hosts live in the 0.2 storage domain, the settings
+  page uses the 0.2 primitives, and the client speaks Typert. A small pool
+  reconnects, writes files atomically and falls back to `exec` when SFTP is
+  unavailable.
 
-| | |
-|---|---|
-| **Host manager** | Add, edit, test (through the jump chain), remove hosts from Settings → SSH Connections, including an optional jump host. Password is write-only in the UI. |
-| **Workspace identity** | Remote workspace rows carry an online/offline dot, a server icon and the host as a tag; the directory picker filters as you type and keeps a fixed width. |
-| **Update check** | Settings → SSH shows the installed version and flags a newer repository tag with a Release link (checked at most once per 6 hours). |
-| **Jump hosts** | Chain hops through `ProxyJump` host references (cycle-checked), or run an OpenSSH-style `ProxyCommand` locally; the terminal follows the same chain with `ssh -J` / `-o ProxyCommand`. |
-| **Config import** | Scans `~/.ssh/config` (+ `config.d`, `Include`) and imports in bulk; entries without a `User` are flagged instead of silently broken. |
-| **Seven routed tools** | `bash`, `read`, `write`, `edit`, `read_image`, `glob`, `grep` — same schemas, executed over SSH. |
-| **Remote workspaces** | Browse a remote directory, pick it, get a local placeholder workspace; deleting the workspace cleans the placeholder up. |
-| **Directory picker fixes** | Browse outside the home directory: jump to any absolute path (Enter, verified against the remote filesystem), a root (`/`) button, a parent-directory button, and symlinks that point at directories are clickable. |
-| **Uploads** | Attaching a file in a remote workspace writes the bytes into the remote directory (collision-safe names) while keeping the message attachment card. |
-| **UI parity** | The Files sidebar lists/previews the remote tree over SFTP, and the Terminal panel opens a remote shell (`ssh -tt`), reusing the official terminal for resize/scrollback. |
-| **Background jobs** | `run_in_background` plus `job_list` / `job_output` / `job_kill` run on the remote host. |
-| **Sandbox parity** | The three sandbox modes fence remote tool calls the same way they fence local ones. |
-| **Trust on first use** | Unknown host keys show a fingerprint dialog; later connections verify `known_hosts`. |
-| **Resilient transport** | Connection pool with reconnect, atomic remote writes, SFTP → `exec`+base64 fallback. |
+## Quick start
+
+```bash
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
+```
+
+Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
+config or add a host, test the connection, and start a session on it.
 
 ![Empty state with import](./docs/images/empty.png)
 
-### Directory picker fixes
+## Usage
 
-The remote directory picker used to start in the login home and only let you
-filter the current listing, so paths outside the home directory (e.g.
-`/data1/...`) were unreachable. It now:
+### Pick a remote workspace
 
-- jumps to any absolute path typed into the jump box (Enter or the *Jump*
-  button) — the path is verified against the remote SSH filesystem first, and
-  non-existent or non-directory paths are reported instead of entered;
-- offers a root (`/`) button, so browsing starts wherever you like;
-- offers a parent-directory button that navigates to the real parent of the
-  current path (not the browse-history back step);
-- treats symlinks that resolve to directories as folders — clicking one
-  verifies it through a remote stat before entering.
+Start a new session, choose the host, browse to a folder and select it. That
+folder becomes the workspace; everything the agent runs happens there. Remote
+workspace rows show an online/offline dot, a server icon and the host name.
 
-Everything else about SSH workspaces is unchanged.
+The picker starts in the remote home, but it does not stop there: jump to any
+absolute path, go straight to `/`, or step up to the parent directory. Paths are
+checked on the remote before the picker enters them, and symlinks that point at
+folders are treated as folders.
+
+### Manage hosts
+
+Settings → SSH Connections is where hosts are added, edited, tested and
+removed. **Import from ~/.ssh/config** reads the file you already use, including
+`config.d` and `Include` chains; entries without a `User` are flagged instead of
+imported broken. Jump hosts work through `ProxyJump` references (with cycle
+detection) or an OpenSSH-style `ProxyCommand`. Passwords are accepted but never
+shown again; keys are recommended.
+
+New hosts show a fingerprint on first connection; after that the plugin checks
+`known_hosts`.
+
+### Files, terminal, uploads and jobs
+
+The Files sidebar browses the remote tree over SFTP. The Terminal opens a
+remote shell with `ssh -tt`, following the same jump chain. Files you attach in
+a remote workspace are written into that folder, and `run_in_background` jobs
+run on the remote host. Deleting the workspace cleans up the local placeholder.
 
 ## Requirements
 
-| | |
-|---|---|
-| DSH | 0.2.1-rc.4 – 0.2.x (rc.5 tested, rc.4 audited) |
-| Node | ≥ 22 |
-| Remote OS | Linux or macOS (`sshd` only, no agent to install) |
-| Auth | key (path or ssh-agent) or password |
-| Topology | multi-hop via `ProxyJump` or `ProxyCommand` |
+- DSH 0.2.1-rc.4 through 0.2.x (rc.5 tested, rc.4 audited)
+- Node.js 22 or newer
+- A remote Linux or macOS host with `sshd`; nothing to install on the other side
+- Key auth (path or ssh-agent) or a password
+- `ProxyJump` or `ProxyCommand` if the host sits behind a jump box
 
 ## Install
 
-From a checkout:
+### From GitHub
+
+```bash
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit
+```
+
+### From a checkout
 
 ```bash
 git clone https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit.git
 dsh plugin --profile desktop add ./Deepseek-harness-SSH-toolkit
 ```
 
-or straight from GitHub:
+Use `--profile web` for a headless web setup. If pnpm reports
+`ERR_PNPM_ADDING_TO_ROOT`, add `-w`. Fully restart DSH after installing.
+
+The plugin is additive: local workspaces behave exactly as before. To remove it:
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit
+dsh plugin --profile desktop remove dsh-ssh-toolkit
 ```
 
-Use `--profile web` for a headless web setup. If pnpm reports
-`ERR_PNPM_ADDING_TO_ROOT`, append `-w`. Then **fully restart DSH** and open
-Settings → SSH Connections.
+### Updating
 
-The plugin is additive: local workspaces behave exactly as before, and removing
-it (`dsh plugin --profile desktop remove dsh-ssh-toolkit`) leaves DSH untouched.
+DSH only offers its own Update button to official plugins, so updates here are
+manual: install the new version, then restart. Settings → SSH shows the
+installed version and turns its footer into "Update available: vX.Y.Z" when the
+repository has a newer tag (checked at most once every 6 hours).
 
-Updates are manual: DSH only offers its own Update button to official plugins, so
-pull/reinstall the package and fully restart. Settings → SSH shows the installed
-version and turns the footer into "Update available: vX.Y.Z" when a newer tag
-exists on the repository (checked at most once per 6 hours).
-
-Install the version you want from its tag, or from the `.tgz` attached to the
-GitHub release (the auto-generated "Source code" archives on that page are not
-installable packages):
+Install a specific version by tag, or from the `.tgz` attached to the GitHub
+release. The auto-generated "Source code" archives on the release page are not
+installable packages.
 
 ```bash
 # by tag
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.4
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
 # or the release asset (local file or URL)
-dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.4.tgz
+dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.9.tgz
 ```
 
-If the profile refuses to replace an already-installed copy, remove it first
-(`dsh plugin --profile desktop remove dsh-ssh-toolkit`) and add the new one.
+If the profile refuses to replace an installed copy, remove it first and add the
+new one.
 
-If pnpm stops with `ERR_PNPM_IGNORED_BUILDS` / "Ignored build scripts:
-cpu-features, ssh2", the profile's `pnpm-workspace.yaml` has undecided build
-entries. Decide them explicitly and re-run the install (ssh2 works without the
-optional native addon, so `false` is the quick path; `true` needs a C++ toolchain):
+### If pnpm stops on build scripts
+
+`ERR_PNPM_IGNORED_BUILDS` ("Ignored build scripts: cpu-features, ssh2") means
+the profile has undecided build entries. Decide them explicitly and re-run the
+install. `ssh2` works without the optional native addon, so `false` is the quick
+path; `true` needs a C++ toolchain.
 
 ```yaml
 allowBuilds:
   cpu-features: false
   ssh2: false
 ```
-For a `link:`/checkout install (the development setup), `git pull` in the
-checkout is the update; the client bundle is read from disk on the next start.
 
-## Quick start
-
-1. Settings → SSH Connections → **Import from ~/.ssh/config** (or **Add host**).
-2. Test the connection once; confirm the host key fingerprint on first use.
-3. New session → pick the host → browse to a folder → it becomes the workspace.
-4. Everything the agent runs now happens on that machine.
+For a `link:` or checkout install, `git pull` in the checkout is the update; the
+client bundle is read from disk on the next start.
 
 ## How it works
 
@@ -153,52 +163,55 @@ src/compat/           UI bridge: remote Files sidebar + terminal
 test/                 339 unit tests (node:test)
 ```
 
+Everything is in one small package: host entry, client bundle, tests and docs.
+There is no monorepo to navigate.
+
 Hosts are stored as records in the `dsh_ssh_hosts` storage domain
 (`~/.dsh/storages/dsh_ssh_hosts.json`). The settings page talks to the host over
 a small Typert remote (`ssh/listHosts`, `saveHost`, `deleteHost`,
 `testConnection`, `scanSshConfig`, plus the remote-workspace calls), so no
 settings namespace is exposed to the wire.
 
-## Notes and limits
+## Known limitations
 
-- Passwords are stored **in plaintext** in `dsh_ssh_hosts.json` (same trade-off
-  as upstream). Prefer keys; the private key itself is never copied.
-- Terminal jump chains use the local `ssh -J`, so hop credentials come from your system ssh config/agent (the stored password applies to the target only).
-- `ProxyCommand` runs a local `/bin/sh` command from your host configuration — the same trust model as OpenSSH. It is never executed for a host you did not configure.
+- Passwords are stored **in plaintext** in `dsh_ssh_hosts.json` (the same
+  trade-off as upstream). Prefer keys; the private key itself is never copied.
+- Terminal jump chains use the local `ssh -J`, so hop credentials come from your
+  system ssh config/agent. The stored password applies to the target only.
+- `ProxyCommand` runs a local `/bin/sh` command from your host configuration,
+  the same trust model as OpenSSH. It is never executed for a host you did not
+  configure.
 - Remote `grep` uses GNU grep, so ignore rules differ slightly from `rg`.
 - Windows remotes are not supported.
-- The Files header still shows the local placeholder path (reads/writes go to the remote path); the terminal uses the local `ssh` client.
-- Uploads write into the remote workspace; the attachment card still references the local staged copy for the model.
+- The Files header still shows the local placeholder path (reads and writes go
+  to the remote path); the terminal uses the local `ssh` client.
+- Uploads write into the remote workspace; the attachment card still references
+  the local staged copy for the model.
 
 ## Troubleshooting
 
-**Connection test fails**
-Check host, port and user; confirm `sshd` runs and the port is reachable. Keys must be `600` and
-paths should avoid spaces. A desktop app launched from Finder may lack `SSH_AUTH_SOCK`; the plugin
-then falls back to `~/.ssh/id_ed25519` → `id_ecdsa` → `id_rsa`. Set an explicit key path if neither
+**Connection test fails.** Check host, port and user; confirm `sshd` runs and the
+port is reachable. Keys must be `600`, and paths should avoid spaces. A desktop
+app launched from Finder may lack `SSH_AUTH_SOCK`; the plugin then falls back to
+`~/.ssh/id_ed25519` → `id_ecdsa` → `id_rsa`. Set an explicit key path if neither
 is available.
 
-**Files sidebar stays on "Reading…"**
-Confirm the plugin loaded with the profile (restart DSH), the directory exists and is readable.
-The panel polls metadata every 3s, so a slow link takes a moment on first load.
+**Files sidebar stays on "Reading…".** Confirm the plugin loaded with the
+profile (restart DSH), and that the directory exists and is readable. The panel
+polls metadata every 3s, so a slow link takes a moment on first load.
 
-**Terminal asks for a password or a host-key confirmation**
-It is a plain local `ssh -tt`; OpenSSH handles auth. Key/agent auth does not prompt. The terminal's
-`known_hosts` is the system one — separate from the plugin's TOFU dialog in Settings.
+**Terminal asks for a password or a host-key confirmation.** It is a plain local
+`ssh -tt`; OpenSSH handles auth. Key/agent auth does not prompt. The terminal's
+`known_hosts` is the system one, separate from the plugin's TOFU dialog in
+Settings.
 
-**Does opening a huge file download all of it?**
-No. Text previews fetch the current page with a remote `awk` window (falling back to a 32 MB-capped
-full read); image/PDF previews are bounded full reads.
+**Does opening a huge file download all of it?** No. Text previews fetch the
+current page with a remote `awk` window (falling back to a 32 MB-capped full
+read); image/PDF previews are bounded full reads.
 
-**Where does an uploaded file go?**
-Into the remote workspace root, with collision-safe names (`report (1).pdf`). A local staged copy is
-kept for the model's attachment card. Uploads are buffered in memory and capped at 256 MiB.
-
-## Roadmap
-
-See [TODO.md](./TODO.md) for the prioritized backlog: Windows remote support,
-streaming uploads/downloads, credential storage, multi-hop terminal credentials,
-E2E with a Docker sshd, and release automation.
+**Where does an uploaded file go?** Into the remote workspace root, with
+collision-safe names (`report (1).pdf`). A local staged copy is kept for the
+model's attachment card. Uploads are buffered in memory and capped at 256 MiB.
 
 ## Development
 
@@ -212,7 +225,14 @@ pnpm pack          # produces the publishable tarball
 The client bundle is hand-authored (`client.js`) and mirrors the Typert
 contract in `src/remote/contract.js`; `pnpm selfcheck` fails if the two drift.
 
+## Contributing
+
+Questions, bug reports, ideas and pull requests are welcome: open an
+[issue](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues)
+or send a PR. If you are reporting a bug, the DSH version, plugin version
+(Settings → SSH footer) and remote OS help a lot.
+
 ## License
 
-MIT — see [LICENSE](./LICENSE). Original work Copyright (c) 2026 dsh-ssh;
+MIT, see [LICENSE](./LICENSE). Original work Copyright (c) 2026 dsh-ssh;
 this continuation Copyright (c) 2026 Maiwulanjiang Maiming.
