@@ -380,11 +380,15 @@ function installUploads(service, agents, pool) {
   return service;
 }
 
-function installTerminalLabels(controller, pool) {
+export function installTerminalLabels(controller, pool) {
   if (!controller || controller.__dshSshToolkitLabels) return controller;
   const originalSpawn = controller.spawn.bind(controller);
-  controller.spawn = async (agent, owner, request, signal) => {
-    const terminal = await originalSpawn(agent, owner, request, signal);
+  // DSH 0.2.1 called spawn(agent, owner, request, signal); 0.2.2 added an id and
+  // a prepare callback before the signal. Forward the arguments unchanged so the
+  // wrapper does not depend on the running DSH signature.
+  controller.spawn = async (...args) => {
+    const terminal = await originalSpawn(...args);
+    const agent = args[0];
     const target = remoteTarget(agent?.session?.header?.cwd, agent?.session?.header?.cwd);
     if (target !== null && terminal && terminal.info) {
       const host = pool.getHost(target.hostId);

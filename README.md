@@ -36,7 +36,7 @@ host. DSH itself stays on your laptop.
 ## Quick start
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.10
 ```
 
 Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
@@ -121,7 +121,7 @@ installable packages.
 
 ```bash
 # by tag
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.10
 # or the release asset (local file or URL)
 dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.9.tgz
 ```
@@ -160,7 +160,7 @@ src/workspace/        router.js (placeholder paths), placeholder.js
 src/jobs.js           remote background jobs
 src/policy.js         sandbox fence
 src/compat/           UI bridge: remote Files sidebar + terminal
-test/                 339 unit tests (node:test)
+test/                 340 unit tests (node:test)
 ```
 
 Everything is in one small package: host entry, client bundle, tests and docs.
