@@ -29,7 +29,7 @@
 ## 快速开始
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.10
 ```
 
 完全退出并重新打开 DSH。然后打开 **设置 → SSH 连接**，导入配置或添加主机，测试连接，
@@ -105,7 +105,7 @@ DSH 只给官方插件提供自己的 Update 按钮，所以这里的更新是�
 
 ```bash
 # 按 tag
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.9
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.10
 # 或 Release 附件（本地文件或 URL）
 dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.9.tgz
 ```
@@ -142,7 +142,7 @@ src/workspace/        router.js（占位路径）、placeholder.js
 src/jobs.js           远端后台任务
 src/policy.js         sandbox 围栏
 src/compat/           UI 桥接：右栏 Files / 终端
-test/                 339 个单元测试（node:test）
+test/                 340 个单元测试（node:test）
 ```
 
 整个项目就是一个小包：host 入口、client bundle、测试和文档都在里面，没有 monorepo 要翻。
