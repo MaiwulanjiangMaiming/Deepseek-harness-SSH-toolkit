@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { remoteTarget, entryType, versionOf, pageOf, sshTerminalArgv, shellQuote, uniqueUploadName, remoteTextWindow, jumpChain } from '../src/compat/ui-bridge.js';
+import { remoteTarget, entryType, versionOf, pageOf, sshTerminalArgv, shellQuote, uniqueUploadName, remoteTextWindow, jumpChain, installTerminalLabels } from '../src/compat/ui-bridge.js';
 import { defaultIdentity, expandProxyCommand } from '../src/ssh/pool.js';
 import { promises as fsp } from 'node:fs';
 import { mapRemoteToLocal, encodeRemotePath } from '../src/workspace/router.js';
@@ -145,4 +145,27 @@ test('sshTerminalArgv passes ProxyCommand through when there is no jump chain', 
   );
   assert.deepEqual(argv.slice(argv.indexOf('-o'), argv.indexOf('-o') + 2), ['-o', 'ProxyCommand=ssh -W %h:%p bastion']);
   assert.equal(argv.includes('-J'), false);
+});
+
+
+test('installTerminalLabels forwards every spawn argument (DSH 0.2.2 signature)', async () => {
+  const root = mapRemoteToLocal('host-1', '/srv/app');
+  const calls = [];
+  const controller = {
+    async spawn(...args) { calls.push(args); return { info: {} }; },
+    environment() { return { cwd: '/local' }; },
+  };
+  const pool = {
+    getHost(id) { return id === 'host-1' ? { id, name: 'box', host: 'example.com' } : undefined; },
+  };
+  installTerminalLabels(controller, pool);
+  const agent = { session: { header: { cwd: root } } };
+  const owner = { id: 'owner' };
+  const prepare = () => {};
+  const signal = new AbortController().signal;
+  const terminal = await controller.spawn(agent, owner, 'terminal-1', prepare, signal);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], [agent, owner, 'terminal-1', prepare, signal]);
+  assert.equal(terminal.info.title, 'box');
+  assert.equal(terminal.info.cwd, '/srv/app');
 });
