@@ -617,6 +617,26 @@ test('workspacePresence de-duplicates concurrent probes and survives a missing r
   ctx.dispose?.();
 });
 
+test('workspaceIdentities maps placeholders without probing hosts', async () => {
+  const ctx = new Context();
+  const svc = new SshRemoteService(ctx, { testConnection: async () => ({ ok: true, banner: 'should not be called' }) });
+  svc.env = { DSH_SSH_REMOTE_ROOT: '/tmp/dsh-identity-root' };
+  svc.setStoredResolver((id) => (id === 'h1' ? { id: 'h1', name: 'build-box' } : undefined));
+  svc.resolveWorkspaceRegistry = () => ({
+    list: () => [
+      { id: 'w1', path: '/tmp/dsh-identity-root/h1/' + encodeRemotePath('/srv/app') },
+      { id: 'w2', path: '/tmp/dsh-identity-root/gone/' + encodeRemotePath('/x') },
+      { id: 'w3', path: '/Users/me/local-folder' },
+    ],
+  });
+  let probes = 0;
+  svc.probeHostPresence = async () => { probes += 1; return 'online'; };
+  const result = await svc.workspaceIdentities();
+  assert.equal(probes, 0);
+  assert.deepEqual(result.states, [{ workspaceId: 'w1', hostId: 'h1', hostName: 'build-box', remotePath: '/srv/app' }]);
+  ctx.dispose?.();
+});
+
 test('migratePlaceholderTitles rewrites only auto-generated host-prefixed titles', async () => {
   const ctx = new Context();
   const svc = new SshRemoteService(ctx, { testConnection: async () => ({ ok: true }) });

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SSH Toolkit",
+    "description": "Run DeepSeek Harness on a remote machine over SSH. Pick a folder there as the workspace and the bash, file and search tools execute there instead of on your laptop. Import hosts from ~/.ssh/config or add them in Settings → SSH Connections."
+  }
+}

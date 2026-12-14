@@ -463,36 +463,27 @@ export class SshRemoteService extends Service {
     }
   }
 
-  // ---------- Sidebar presence (online / offline dots) ----------
+  // ---------- Sidebar identity + presence ----------
   /**
-   * Remote workspace health for the sidebar dots.
+   * Fast workspace identity mapping for the sidebar, without any network I/O.
    *
    * Workspaces whose path is a placeholder (`<root>/<hostId>/<base64url>`, see
    * src/workspace/router.js) are mapped back to their host through the
-   * reversible router, then each distinct host is probed once. A failed probe
-   * (unreachable, auth rejected, unknown host key) is reported as "offline"
-   * instead of thrown, so one dead host never blanks the whole list. Hosts that
-   * are no longer configured are skipped — their rows get no dot.
-   * @returns { states: [{ workspaceId, hostId, remotePath, status: 'online'|'offline' }] }
+   * reversible router. Only the local registry and the stored host table are
+   * read, so the client can paint the remote icon and host chip before any SSH
+   * probe finishes. Hosts that are no longer configured are skipped.
+   * @returns { states: [{ workspaceId, hostId, hostName, remotePath }] }
    */
-  async workspacePresence() {
+  collectWorkspaceStates() {
     const registry = this.resolveWorkspaceRegistry();
-    if (!registry || typeof registry.list !== 'function') return { states: [] };
+    if (!registry || typeof registry.list !== 'function') return [];
     let entities;
     try {
       entities = registry.list();
     } catch {
-      return { states: [] };
+      return [];
     }
-    // Upgrade the old auto titles (host baked into the name) to the bare basename;
-    // the chip now carries the host. Retried on later polls while any legacy title
-    // remains, so a first poll that races the stored-host resolver is not fatal.
-    // In-flight de-dupe keeps writes from overlapping.
-    if (this.titleMigration === null) {
-      this.titleMigration = this.migratePlaceholderTitles(entities)
-        .catch(() => 0)
-        .finally(() => { this.titleMigration = null; });
-    }
+    this.kickTitleMigration(entities);
     const states = [];
     for (const entity of Array.isArray(entities) ? entities : []) {
       const localPath = entity && typeof entity.path === 'string' ? entity.path : '';
@@ -513,6 +504,44 @@ export class SshRemoteService extends Service {
       const hostName = typeof cfg.name === 'string' && cfg.name.trim().length > 0 ? cfg.name.trim() : mapped.hostId;
       states.push({ workspaceId: String(entity.id ?? ''), hostId: mapped.hostId, hostName, remotePath: mapped.remotePath });
     }
+    return states;
+  }
+
+  /**
+   * Start the legacy title rewrite once; the migration stays off the icon path.
+   * Older releases encoded the host into the title ("host / project" or
+   * "project · host") because the sidebar had no chip. The host is metadata
+   * now, so leaving it in the name would print it twice. Only exact auto shapes
+   * are touched (see isLegacyPlaceholderTitle); a user-edited title is kept.
+   */
+  kickTitleMigration(entities) {
+    if (this.titleMigration !== null) return;
+    this.titleMigration = this.migratePlaceholderTitles(entities)
+      .catch(() => 0)
+      .finally(() => { this.titleMigration = null; });
+  }
+
+  /**
+   * Fast sidebar identity RPC: workspaceId -> host id/name without probing.
+   * The client paints remote icons and host chips from this immediately, then
+   * calls workspacePresence for the online/offline dot.
+   * @returns { states: [{ workspaceId, hostId, hostName, remotePath }] }
+   */
+  workspaceIdentities() {
+    return { states: this.collectWorkspaceStates() };
+  }
+
+  /**
+   * Remote workspace health for the sidebar dots.
+   *
+   * Identity mapping is local; each distinct host is then probed once. A failed
+   * probe (unreachable, auth rejected, unknown host key) is reported as
+   * "offline" instead of thrown, so one dead host never blanks the whole list.
+   * Hosts that are no longer configured are skipped — their rows get no dot.
+   * @returns { states: [{ workspaceId, hostId, hostName, remotePath, status: 'online'|'offline' }] }
+   */
+  async workspacePresence() {
+    const states = this.collectWorkspaceStates();
     const hostIds = [...new Set(states.map((state) => state.hostId))];
     const probed = await Promise.all(hostIds.map((hostId) => this.probeHostPresence(hostId)));
     const statusOf = new Map(hostIds.map((hostId, index) => [hostId, probed[index]]));

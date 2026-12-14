@@ -278,6 +278,7 @@ window.__ModuleLoader__.load({
       "trust.error": "保存失败",
       "presence.online": "SSH 在线",
       "presence.offline": "SSH 离线",
+      "presence.checking": "SSH 检测中",
     };
     var SSH_EN = {
       "title": "Select Workspace Directory",
@@ -336,6 +337,7 @@ window.__ModuleLoader__.load({
       "trust.error": "Failed to save",
       "presence.online": "SSH online",
       "presence.offline": "SSH offline",
+      "presence.checking": "Checking SSH",
     };
 
     // ---------- pure model helpers (inline copy of lib/hosts-model.js) ----------
@@ -490,6 +492,7 @@ window.__ModuleLoader__.load({
         remoteDescriptor('trustHostKey', ['hostId', 'rawKeyBase64', 'fingerprint'], 'TrustHostKeyResult'),
         remoteDescriptor('scanSshConfig', [], 'ScanSshConfigResult'),
         remoteDescriptor('workspacePresence', [], 'WorkspacePresenceResult'),
+        remoteDescriptor('workspaceIdentities', [], 'WorkspaceIdentitiesResult'),
         remoteDescriptor('checkUpdate', [], 'CheckUpdateResult'),
       ],
     };
@@ -1103,12 +1106,15 @@ window.__ModuleLoader__.load({
       '[data-row-key^="workspace:"][data-ssh-presence="online"]::after{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.16)}',
       '[data-row-key^="workspace:"][data-ssh-presence="offline"]::after{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.16)}',
       '[data-row-key^="workspace:"]:hover::after{display:none}',
-      // A remote workspace swaps the stock folder glyph for a small server mark
-      // (same slot position, theme colour) and shows the host as a chip before the
-      // project name, so "host / project" no longer has to be one string.
-      '[data-ssh-remote] > span:first-child{display:none}',
-      '[data-ssh-remote]::before{content:"";flex:none;width:16px;height:16px;background:currentColor;color:var(--dsw-alias-label-tertiary,#9a9a9a);-webkit-mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%3E%3Crect%20x%3D%222%22%20y%3D%222.6%22%20width%3D%2212%22%20height%3D%224.6%22%20rx%3D%221.2%22%2F%3E%3Crect%20x%3D%222%22%20y%3D%228.8%22%20width%3D%2212%22%20height%3D%224.6%22%20rx%3D%221.2%22%2F%3E%3Ccircle%20cx%3D%224.4%22%20cy%3D%224.9%22%20r%3D%22.8%22%2F%3E%3Ccircle%20cx%3D%224.4%22%20cy%3D%2211.1%22%20r%3D%22.8%22%2F%3E%3C%2Fsvg%3E") no-repeat center/contain;mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%3E%3Crect%20x%3D%222%22%20y%3D%222.6%22%20width%3D%2212%22%20height%3D%224.6%22%20rx%3D%221.2%22%2F%3E%3Crect%20x%3D%222%22%20y%3D%228.8%22%20width%3D%2212%22%20height%3D%224.6%22%20rx%3D%221.2%22%2F%3E%3Ccircle%20cx%3D%224.4%22%20cy%3D%224.9%22%20r%3D%22.8%22%2F%3E%3Ccircle%20cx%3D%224.4%22%20cy%3D%2211.1%22%20r%3D%22.8%22%2F%3E%3C%2Fsvg%3E") no-repeat center/contain}',
-      '[data-ssh-remote]:hover::before{display:none}',
+      // Remote rows keep DSH's own folder glyph, so its closed/open states still
+      // work. A small prompt badge marks the folder as an SSH workspace; the host
+      // chip and presence dot still ride data-ssh-host / data-ssh-presence.
+      '[data-ssh-remote] > span:first-child{position:relative;overflow:visible}',
+      '[data-ssh-remote] > span:first-child::after{content:"";position:absolute;right:-2px;bottom:-2px;width:8px;height:8px;pointer-events:none;background:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%208%208%22%3E%3Crect%20x%3D%22.5%22%20y%3D%22.5%22%20width%3D%227%22%20height%3D%227%22%20rx%3D%222%22%20fill%3D%22%233F7BF2%22%2F%3E%3Cpath%20d%3D%22M2.1%202.7L3.9%204L2.1%205.3%22%20fill%3D%22none%22%20stroke%3D%22%23F7FAFF%22%20stroke-width%3D%221.1%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M4.4%205.1H6%22%20stroke%3D%22%23F7FAFF%22%20stroke-width%3D%221.1%22%20stroke-linecap%3D%22round%22%2F%3E%3C%2Fsvg%3E") center/contain no-repeat;transform-origin:right bottom;transition:transform .16s ease}',
+      '[data-ssh-remote][aria-expanded="true"] > span:first-child::after{transform:scale(1.12)}',
+      "@keyframes dsh-ssh-checking{0%,100%{opacity:.35}50%{opacity:1}}",
+      '[data-row-key^="workspace:"][data-ssh-presence="checking"]::after{animation:dsh-ssh-checking 1.4s ease-in-out infinite}',
+      '@media (prefers-reduced-motion:reduce){[data-row-key^="workspace:"][data-ssh-presence="checking"]::after{animation:none}[data-ssh-remote] > span:first-child::after{transition:none}}',
       '[data-ssh-host]::before{content:attr(data-ssh-host);display:inline-block;margin-inline-end:6px;padding:0 5px;border-radius:5px;background:var(--dsw-alias-bg-layer-2,#2a2b30);color:var(--dsw-alias-label-secondary,#b8b8b8);font-size:10px;line-height:16px;vertical-align:middle;max-width:88px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       "@media (max-width:560px){.tk-form-grid{grid-template-columns:1fr}.tk-col-2,.tk-col-3,.tk-col-4,.tk-col-6{grid-column:1/-1}.tk-card{flex-direction:column}.tk-card-actions{width:100%;justify-content:flex-end}}"
     ].join("");
@@ -3213,10 +3219,17 @@ window.__ModuleLoader__.load({
       var ATTR = "data-ssh-presence";
       var REMOTE_ATTR = "data-ssh-remote";
       var HOST_ATTR = "data-ssh-host";
-      var stateById = {};
+      var identityById = {};
+      var statusById = {};
       var disposed = false;
       var pollTimer = null;
       var paintTimer = null;
+      var identityInflight = null;
+      var presenceInflight = null;
+      var identityRetries = 0;
+      var identityRetryPending = false;
+      var presencePending = false;
+      var lastRowSignature = "";
 
       function rows() {
         try {
@@ -3250,33 +3263,74 @@ window.__ModuleLoader__.load({
         var title = titleNode(row);
         if (title) title.removeAttribute(HOST_ATTR);
       }
+      function identityOf(state) {
+        if (!state || typeof state.workspaceId !== "string") return null;
+        return {
+          workspaceId: state.workspaceId,
+          hostId: typeof state.hostId === "string" ? state.hostId : "",
+          hostName: typeof state.hostName === "string" ? state.hostName : "",
+          remotePath: typeof state.remotePath === "string" ? state.remotePath : "",
+        };
+      }
+      function applyIdentities(states) {
+        var next = {};
+        for (var i = 0; i < states.length; i++) {
+          var identity = identityOf(states[i]);
+          if (identity) next[identity.workspaceId] = identity;
+        }
+        identityById = next;
+      }
+      function applyPresence(states) {
+        var next = {};
+        for (var i = 0; i < states.length; i++) {
+          var state = states[i];
+          if (!state || typeof state.workspaceId !== "string") continue;
+          if (state.status === "online" || state.status === "offline") next[state.workspaceId] = state.status;
+          // Presence carries the same identity fields. Keep the fast map usable
+          // when the identity RPC is unavailable or raced the mount.
+          var extra = identityOf(state);
+          if (extra && (!identityById[state.workspaceId] || identityById[state.workspaceId].hostName !== extra.hostName)) {
+            identityById[state.workspaceId] = extra;
+          }
+        }
+        statusById = next;
+      }
       function paint() {
         paintTimer = null;
         if (disposed) return;
         var nodes = rows();
+        var keys = [];
         for (var i = 0; i < nodes.length; i++) {
           var row = nodes[i];
           var key = row.getAttribute("data-row-key") || "";
-          var info = stateById[key.slice("workspace:".length)];
-          var status = info && (info.status === "online" || info.status === "offline") ? info.status : null;
-          if (status === null) {
+          keys.push(key);
+          var id = key.slice("workspace:".length);
+          var identity = identityById[id];
+          if (!identity) {
             if (row.hasAttribute(ATTR) || row.hasAttribute(REMOTE_ATTR)) clearRow(row);
             continue;
           }
           if (!row.hasAttribute(REMOTE_ATTR)) row.setAttribute(REMOTE_ATTR, "");
-          if (row.getAttribute(ATTR) !== status) {
-            row.setAttribute(ATTR, status);
-            row.setAttribute("title", t(status === "online" ? "presence.online" : "presence.offline"));
+          var status = statusById[id];
+          var presence = status === "online" || status === "offline" ? status : "checking";
+          if (row.getAttribute(ATTR) !== presence) {
+            row.setAttribute(ATTR, presence);
+            row.setAttribute("title", t(presence === "online" ? "presence.online" : presence === "offline" ? "presence.offline" : "presence.checking"));
           }
           var title = titleNode(row);
           if (title) {
-            var host = info && typeof info.hostName === "string" ? info.hostName : "";
+            var host = identity.hostName || "";
             if (host) {
               if (title.getAttribute(HOST_ATTR) !== host) title.setAttribute(HOST_ATTR, host);
             } else if (title.hasAttribute(HOST_ATTR)) {
               title.removeAttribute(HOST_ATTR);
             }
           }
+        }
+        var signature = keys.join("|");
+        if (signature !== lastRowSignature) {
+          lastRowSignature = signature;
+          if (signature !== "") requestIdentities();
         }
       }
       function schedulePaint() {
@@ -3286,44 +3340,98 @@ window.__ModuleLoader__.load({
         // the whole document every 120ms.
         paintTimer = window.setTimeout(paint, 300);
       }
-      function onVisibilityChange() {
-        if (typeof document !== "undefined" && !document.hidden) schedulePaint();
+      function schedulePresence(delay) {
+        if (disposed || presencePending) return;
+        presencePending = true;
+        var run = function () {
+          presencePending = false;
+          requestPresence();
+        };
+        if (typeof window.requestIdleCallback === "function") {
+          window.requestIdleCallback(run, { timeout: delay });
+        } else {
+          window.setTimeout(run, delay);
+        }
       }
-      function poll() {
-        if (disposed) return Promise.resolve();
-        // A poll can open real SSH connections per host. Skip it when the window is
-        // hidden or the sidebar is collapsed (no row exists to paint), and let the
-        // observer/next tick catch up once rows are visible again.
-        if (typeof document !== "undefined" && document.hidden) return Promise.resolve();
+      function scheduleIdentityRetry() {
+        if (disposed || identityRetryPending) return;
+        if (identityRetries >= 5) {
+          // Fast identity unavailable (old host or repeated failures): let the
+          // presence RPC fill the identity fields as a slower fallback.
+          schedulePresence(0);
+          return;
+        }
+        identityRetries += 1;
+        identityRetryPending = true;
+        window.setTimeout(function () {
+          identityRetryPending = false;
+          requestIdentities();
+        }, 500);
+      }
+      function requestIdentities() {
+        if (disposed || (typeof document !== "undefined" && document.hidden)) return Promise.resolve(false);
+        if (rows().length === 0) return Promise.resolve(false);
+        if (identityInflight !== null) return identityInflight;
+        var call = remoteCall("workspaceIdentities");
+        var run = Promise.resolve().then(function () { return call(); }).then(function (response) {
+          if (disposed) return false;
+          var value = unwrapRemoteResponse(response);
+          if (value === null) {
+            scheduleIdentityRetry();
+            return false;
+          }
+          applyIdentities(Array.isArray(value.states) ? value.states : []);
+          identityRetries = 0;
+          paint();
+          schedulePresence(1000);
+          return true;
+        }, function () {
+          scheduleIdentityRetry();
+          return false;
+        });
+        var tracked = run.then(function (ok) {
+          if (identityInflight === tracked) identityInflight = null;
+          return ok;
+        });
+        identityInflight = tracked;
+        return tracked;
+      }
+      function requestPresence() {
+        if (disposed || (typeof document !== "undefined" && document.hidden)) return Promise.resolve();
         if (rows().length === 0) return Promise.resolve();
+        if (presenceInflight !== null) return presenceInflight;
         var call = remoteCall("workspacePresence");
-        return Promise.resolve()
-          .then(function () { return call(); })
-          .then(function (response) {
-            var value = unwrapRemoteResponse(response);
-            if (value === null) return; // transport/business failure: keep the last known dots
-            var states = value && Array.isArray(value.states) ? value.states : [];
-            var next = {};
-            for (var i = 0; i < states.length; i++) {
-              var state = states[i];
-              if (state && typeof state.workspaceId === "string") {
-                next[state.workspaceId] = {
-                  status: state.status,
-                  hostName: typeof state.hostName === "string" ? state.hostName : "",
-                };
-              }
-            }
-            stateById = next;
-            paint();
-          }, function () { /* remote not mounted yet; the next poll retries */ });
+        var run = Promise.resolve().then(function () { return call(); }).then(function (response) {
+          if (disposed) return;
+          var value = unwrapRemoteResponse(response);
+          if (value === null) return;
+          applyPresence(Array.isArray(value.states) ? value.states : []);
+          paint();
+        }, function () {});
+        var tracked = run.then(function () {
+          if (presenceInflight === tracked) presenceInflight = null;
+        });
+        presenceInflight = tracked;
+        return tracked;
+      }
+      function onVisibilityChange() {
+        if (typeof document !== "undefined" && !document.hidden) {
+          schedulePaint();
+          requestIdentities();
+        }
       }
       var watchRoot = document.body || document.documentElement;
       if (!watchRoot) return;
       var observer = new MutationObserver(schedulePaint);
       observer.observe(watchRoot, { childList: true, subtree: true });
       if (typeof document.addEventListener === "function") document.addEventListener("visibilitychange", onVisibilityChange);
-      pollTimer = window.setInterval(poll, 20000);
-      poll();
+      pollTimer = window.setInterval(function () {
+        return Promise.all([requestIdentities(), requestPresence()]);
+      }, 20000);
+      // Paint identities immediately from local data; probe hosts slightly later
+      // so startup no longer waits for (or floods) SSH connections.
+      requestIdentities();
+      schedulePresence(1000);
       ctx.effect(function () {
         return function () {
           disposed = true;

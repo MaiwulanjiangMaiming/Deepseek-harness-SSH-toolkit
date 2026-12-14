@@ -121,7 +121,13 @@ test('presence paint marks remote rows and clears them when the host state disap
     { workspaceId: 'w1', hostId: 'h1', hostName: 'build-box', status: 'online' },
     { workspaceId: 'w2', hostId: 'h2', hostName: 'devuser', status: 'offline' },
   ];
-  const ssh = { workspacePresence: async () => ({ ok: true, value: { states } }) };
+  const ssh = {
+    workspaceIdentities: async () => ({
+      ok: true,
+      value: { states: states.map(({ status, ...identity }) => identity) },
+    }),
+    workspacePresence: async () => ({ ok: true, value: { states } }),
+  };
   const { ctx } = makeCtx(ssh);
   loaded.factory(requireStub).apply(ctx);
   await tick();
@@ -144,4 +150,33 @@ test('presence paint marks remote rows and clears them when the host state disap
   assert.equal(rows[0].hasAttribute('data-ssh-presence'), false);
   assert.equal(rows[0].hasAttribute('data-ssh-remote'), false);
   assert.equal(rows[0].titleNode.hasAttribute('data-ssh-host'), false);
+});
+
+
+test('new workspace identities paint the remote marker before a slow presence probe finishes', async () => {
+  rows = [fakeRow('w1', { title: true })];
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const ssh = {
+    workspaceIdentities: async () => ({
+      ok: true,
+      value: { states: [{ workspaceId: 'w1', hostId: 'h1', hostName: 'build-box', remotePath: '/srv/app' }] },
+    }),
+    workspacePresence: () => pending,
+  };
+  const { ctx } = makeCtx(ssh);
+  loaded.factory(requireStub).apply(ctx);
+  await tick();
+  await tick();
+  assert.equal(rows[0].getAttribute('data-ssh-remote'), '');
+  assert.equal(rows[0].titleNode.getAttribute('data-ssh-host'), 'build-box');
+  assert.equal(rows[0].getAttribute('data-ssh-presence'), 'checking');
+
+  release({
+    ok: true,
+    value: { states: [{ workspaceId: 'w1', hostId: 'h1', hostName: 'build-box', remotePath: '/srv/app', status: 'online' }] },
+  });
+  await tick();
+  await tick();
+  assert.equal(rows[0].getAttribute('data-ssh-presence'), 'online');
 });
