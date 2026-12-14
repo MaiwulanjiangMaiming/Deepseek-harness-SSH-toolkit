@@ -53,6 +53,10 @@ export const SCAN_SSH_CONFIG_ENDPOINT = REMOTE_NAMESPACE + '/' + SCAN_SSH_CONFIG
 // whether that host answers right now (cached host-side, so polling is cheap).
 export const WORKSPACE_PRESENCE_METHOD = 'workspacePresence';
 export const WORKSPACE_PRESENCE_ENDPOINT = REMOTE_NAMESPACE + '/' + WORKSPACE_PRESENCE_METHOD;
+// Fast local mapping (no SSH): the sidebar paints remote icons and host chips
+// immediately, then workspacePresence fills in the reachability dot.
+export const WORKSPACE_IDENTITIES_METHOD = 'workspaceIdentities';
+export const WORKSPACE_IDENTITIES_ENDPOINT = REMOTE_NAMESPACE + '/' + WORKSPACE_IDENTITIES_METHOD;
 // Update check: the highest stable tag in the GitHub repo versus package.json.
 export const CHECK_UPDATE_METHOD = 'checkUpdate';
 export const CHECK_UPDATE_ENDPOINT = REMOTE_NAMESPACE + '/' + CHECK_UPDATE_METHOD;
@@ -149,6 +153,13 @@ function workspacePresenceDescriptor(client) {
   return descriptor(client, WORKSPACE_PRESENCE_METHOD, [], 'WorkspacePresenceResult');
 }
 
+// workspaceIdentities(): workspace -> host identity only; never opens an SSH
+// connection, so the sidebar can paint icons on app start without waiting for
+// presence probes.
+function workspaceIdentitiesDescriptor(client) {
+  return descriptor(client, WORKSPACE_IDENTITIES_METHOD, [], 'WorkspaceIdentitiesResult');
+}
+
 // checkUpdate(): the settings footer's version probe. No wire arguments;
 // the host owns the GitHub tags read and the 6h cache.
 function checkUpdateDescriptor(client) {
@@ -172,6 +183,7 @@ export const HOST_TYPERT_CONTRIBUTION = Object.freeze({
     Object.freeze(trustHostKeyDescriptor(false)),
     Object.freeze(scanSshConfigDescriptor(false)),
     Object.freeze(workspacePresenceDescriptor(false)),
+    Object.freeze(workspaceIdentitiesDescriptor(false)),
     Object.freeze(checkUpdateDescriptor(false)),
   ]),
   model: undefined,
@@ -192,6 +204,7 @@ export const CLIENT_TYPERT_REMOTE = Object.freeze({
     Object.freeze(trustHostKeyDescriptor(true)),
     Object.freeze(scanSshConfigDescriptor(true)),
     Object.freeze(workspacePresenceDescriptor(true)),
+    Object.freeze(workspaceIdentitiesDescriptor(true)),
     Object.freeze(checkUpdateDescriptor(true)),
   ]),
 });

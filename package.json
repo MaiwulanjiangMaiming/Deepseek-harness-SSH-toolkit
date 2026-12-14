@@ -1,7 +1,7 @@
 {
   "name": "dsh-ssh-toolkit",
-  "version": "1.4.10",
-  "description": "SSH remote workspaces for DeepSeek Harness — run sessions on a remote machine.",
+  "version": "1.4.11",
+  "description": "SSH remote workspaces for DeepSeek Harness. Run sessions on a remote machine over SSH.",
   "type": "module",
   "engines": {
     "node": ">=22",
@@ -12,6 +12,8 @@
     ".": "./index.js",
     "./client": "./client.js",
     "./tools": "./tools/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./src/*": "./src/*",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
@@ -21,7 +23,9 @@
     "client.js",
     "tools",
     "src",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json"
   ],
   "repository": {
     "type": "git",

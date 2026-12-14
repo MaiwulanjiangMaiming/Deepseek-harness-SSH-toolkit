@@ -1,0 +1,11 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="dshssh-folder" x1="9" y1="7" x2="29" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#86B6FF"/>
+      <stop offset="1" stop-color="#3F7BF2"/>
+    </linearGradient>
+  </defs>
+  <path d="M5.5 9.5C5.5 8.12 6.62 7 8 7H12.7C13.42 7 14.11 7.29 14.62 7.8L16.45 9.63C16.96 10.14 17.65 10.43 18.37 10.43H28C29.38 10.43 30.5 11.55 30.5 12.93V26.5C30.5 27.88 29.38 29 28 29H8C6.62 29 5.5 27.88 5.5 26.5V9.5Z" fill="url(#dshssh-folder)"/>
+  <path d="M12.4 17.2L17.2 21.4L12.4 25.6" stroke="#F7FAFF" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M20.2 23.6H25.6" stroke="#F7FAFF" stroke-width="2.7" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SSH 工具包",
+    "description": "通过 SSH 在远端机器上运行 DeepSeek Harness。在远端选一个文件夹作为工作区，bash、文件和搜索工具都会在那台机器上执行。可以在“设置 → SSH 连接”里从 ~/.ssh/config 导入主机，或手动添加。"
+  }
+}
