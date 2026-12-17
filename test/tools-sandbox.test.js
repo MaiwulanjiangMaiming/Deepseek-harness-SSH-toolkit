@@ -31,7 +31,7 @@ function makeMemorySftp(initial = {}) {
       if (!e) return cb({ code: 2, message: 'no such file' });
       return (rest.length >= 1 && rest[0] === 'utf8') ? cb(null, e.data.toString('utf8')) : cb(null, e.data);
     },
-    writeFile(p, data, cb) { files.set(p, { type: 'file', data: Buffer.from(data), size: Buffer.byteLength(data) }); cb(null); },
+    writeFile(p, data, options, cb) { files.set(p, { type: 'file', data: Buffer.from(data), size: Buffer.byteLength(data) }); cb(null); },
     rename(from, to, cb) { const e = files.get(from); if (!e) return cb({ code: 2, message: 'no such file' }); files.delete(from); files.set(to, e); cb(null); },
     unlink(p, cb) { files.delete(p); cb(null); },
     readdir(p, cb) { cb(null, []); },
@@ -342,4 +342,13 @@ test('local delegation mode: bash read-only + sandbox_permissions=workspace-writ
   assert.equal(out.stdout.text, 'hi\n');
   assert.equal(approval._calls.length, 1);
   assert.equal(approval._calls[0].toolName, 'bash');
+});
+test('enableRemoteBash=false blocks foreground and background even in full access', async () => {
+  const ctx = makeSandboxCtx({ sshPool: {}, mode: 'danger-full-access' });
+  applyRemote(ctx, { enableRemoteBash: false });
+  for (const background of [false, true]) {
+    await assert.rejects(getTool(ctx, 'bash').execute({
+      command: 'pwd', description: 'test', run_in_background: background,
+    }, makeExec('h1', '/project')), /Remote Bash is disabled/);
+  }
 });

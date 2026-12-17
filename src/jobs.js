@@ -55,17 +55,17 @@ function token() {
   return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
-function escapeRegex(s) {
-  return String(s).replace(/[.*+?^$[\]{}()|/\\]/g, '\\$&');
-}
-
 // ── Pure command assembly (unit-testable) ─────────────────────────────────────
 // Background start command: setsid starts the process in its own session/process
 // group; the whole thing is a single command (no outer && chain) with cd embedded
 // inside bash -c.
-export function buildSpawnCommand({ cmd, cwd, logPath, statusPath }) {
-  const inner = 'cd ' + shellQuoteSingle(cwd) + ' && ( ' + cmd + ' ); ec=$?; printf "%s\n" "$ec" > ' + shellQuoteSingle(statusPath);
-  return 'setsid bash -c ' + shellQuoteSingle(inner) + ' >' + shellQuoteSingle(logPath) + ' 2>&1 </dev/null & echo $!';
+export function buildSpawnCommand({ cmd, cwd, logPath, statusPath, setsid = true }) {
+  const inner = 'cd ' + shellQuoteSingle(cwd) + ' && bash -c ' + shellQuoteSingle(cmd)
+    + '; ec=$?; printf "%s\\n" "$ec" > ' + shellQuoteSingle(statusPath);
+  const start = 'bash -c ' + shellQuoteSingle(inner) + ' >' + shellQuoteSingle(logPath) + ' 2>&1 </dev/null & echo $!';
+  // macOS has no setsid executable. Noninteractive bash job control gives
+  // the background command a separate process group with $! as its leader.
+  return 'umask 077; ' + (setsid ? 'setsid ' + start : 'bash -c ' + shellQuoteSingle('set -m || exit 1; ' + start));
 }
 
 // Process-tree kill command: the background bash is the setsid group leader, so
@@ -79,17 +79,11 @@ export function buildAliveProbeCommand(pid) {
   return 'kill -0 ' + pid + ' 2>/dev/null && echo ALIVE || echo DEAD';
 }
 
-// Foreground-timeout process-tree kill: match the remote cmdline exactly with the
-// full "cd <cwd> && <cmd>" text (regex-escaped) so no other task is killed.
-export function buildForegroundTreeKillCommand(cmd, cwd) {
-  const pattern = escapeRegex('cd ' + (cwd ? cwd + ' && ' : '') + cmd);
-  return 'pkill -TERM -f ' + shellQuoteSingle(pattern) + ' 2>/dev/null; true';
-}
-
 // Parse the "$!" PID from the spawn command's stdout (strips whitespace/trailing).
 export function parseSpawnPid(text) {
   const m = /^\s*(\d+)\s*$/.exec(String(text || '').trim());
-  return m ? Number(m[1]) : null;
+  const pid = m ? Number(m[1]) : 0;
+  return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
 }
 
 // ── Runtime job hooks ────────────────────────────────────────────────────────
@@ -112,10 +106,12 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
     // disk, and the done poll sees !alive && ec===null, misreporting 'completed exit
     // code: 0' (an instant, side-effect-free success). Pre-creating the directory
     // with a single foreground exec avoids that; failure throws.
-    await conn.exec('mkdir -p ' + shellQuoteSingle(jobDir), { timeoutMs: 15_000 });
-    const spawnCmd = buildSpawnCommand({ cmd, cwd, logPath, statusPath });
+    const init = await conn.exec('umask 077 && mkdir -p ' + shellQuoteSingle(jobDir)
+      + ' && (command -v setsid >/dev/null || echo NO_SETSID)', { timeoutMs: 15_000 });
+    if (init.code !== 0) throw new SshError({ hostId, stage: 'spawn', message: 'cannot create remote job directory' });
+    const spawnCmd = buildSpawnCommand({ cmd, cwd, logPath, statusPath, setsid: !init.stdout.includes('NO_SETSID') });
     const r = await conn.exec(spawnCmd, { timeoutMs: 15_000 });
-    if (r.code === -1) throw new SshError({ hostId, stage: 'spawn', message: 'background spawn channel closed unexpectedly' });
+    if (r.code !== 0) throw new SshError({ hostId, stage: 'spawn', message: 'background spawn channel closed unexpectedly' });
     const pid = parseSpawnPid(r.stdout);
     if (pid === null) {
       throw new SshError({ hostId, stage: 'spawn', message: 'could not parse background pid from output ' + JSON.stringify(r.stdout) });
@@ -188,7 +184,7 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
         buffered = '';
         cursor = 0;
       }
-      const bytes = await fs.readBytes(logPath, { offset: start });
+      const bytes = await fs.readBytes(logPath, { offset: start, length: size - start });
       buffered += bytes.toString('utf8');
       if (buffered.length > MAX_LOG_BYTES) {
         const drop = buffered.length - MAX_LOG_BYTES;
@@ -272,9 +268,4 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
     Object.defineProperty(hooks, key, { value, enumerable: false, configurable: true });
   }
   return hooks;
-}
-
-// Foreground-timeout cleanup: assemble and send the kill-tree command (best-effort, silent on failure).
-export async function killForegroundTree(conn, cmd, cwd) {
-  await conn.exec(buildForegroundTreeKillCommand(cmd, cwd), { timeoutMs: 10_000 }).catch(() => {});
 }

@@ -1,6 +1,6 @@
 # TODO / Roadmap
 
-当前版本：`1.4.11` · 目标 DSH：`0.2.1-rc.4 – 0.2.x` · 测试：343 个单测 + CI（Node 22/24、pack）
+当前版本：`1.4.12` · 目标 DSH：`0.2.1-rc.4 – 0.2.x` · 测试：372 项测试 + CI（Node 22/24）
 
 图例：`P0` 阻塞主流程 · `P1` 重要 · `P2` 体验/工程 · `—` 待定
 
@@ -8,7 +8,7 @@
 
 ## P0 · Windows 远端支持
 
-**状态：未开始。阻塞项：需要一台可达的 Windows 主机做真机验证。**
+Windows 远端支持尚未开始，真机验证需要一台启用 OpenSSH Server 的 Windows 主机。
 
 Windows 不是加一个开关：现有实现默认 POSIX（`cd && cmd`、`grep`/`find`、`/` 路径）。
 需要一层平台适配，按以下顺序做，每步都要真机验证：
@@ -59,19 +59,30 @@ Windows 不是加一个开关：现有实现默认 POSIX（`cd && cmd`、`grep`/
 - [ ] Files 轮询自适应：面板可见 3s、隐藏暂停、慢链路退避
 - [ ] 目录 stat 缓存与变更合并，减少 round trip
 - [x] 连接池容量：满时驱逐空闲连接并带超时（不再无限等待）；跳板连接不被驱逐
-- [ ] 图片/PDF 分块流式预览（当前受 32 MiB 上限整读）
+- [x] 图片/PDF 范围预览按需读取，单次请求默认上限 32 MiB
 
 ## P2 · 工程
 
 - [ ] **E2E**：CI 用 Docker 起 `sshd`（含一个 jump 容器），跑 pool / files / upload / terminal smoke
 - [ ] **client bundle 构建去重**：`src/hosts/model.js` 与 `client.js` 内联副本改为构建注入
-- [ ] **发布流水线**：tag + GitHub Release 已自动化；npm publish 仍未接入（当前只能从 git/本地安装）
+- [x] 推送版本标签并通过 CI 后，自动发布 GitHub Release 和版本说明，用户按标签安装。
 - [ ] **兼容性矩阵**：对 0.2.x 若干版本跑安装 + 启动 smoke
 - [ ] **错误码表**：`SshError.stage` → 用户可操作提示（文档 + 设置页内联）
 
 ---
 
 ## 已完成（近期）
+
+### 1.4.12
+
+- [x] SFTP 覆盖失败时保留旧文件，保存时保留普通权限，修复分段短读和并发同名上传。
+- [x] 修改连接配置时刷新连接池和跳板依赖，合并并发首连，保护正在使用的连接。
+- [x] 首次信任绑定实际握手地址、端口和指纹，拒绝撤销密钥，修正通配符和多跳顺序。
+- [x] 前后台 Bash 支持 `workdir`，进入目录失败立即停止，支持取消和有上限的前台输出。
+- [x] macOS 支持无 SFTP 的读写、目录浏览和无 setsid 的后台任务。
+- [x] 加入本机 SSH 握手、OpenSSH SFTP、系统命令和审查回归测试。
+
+### 更早版本
 
 - [x] DSH 0.2 迁移：storage domain、Typert strict codec、primitives 图标
 - [x] `~/.ssh/config` 导入（`config.d`、`Include`、`Host *` 默认值）

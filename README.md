@@ -25,9 +25,9 @@ host. DSH itself stays on your laptop.
 - **Bring your SSH config.** Import `~/.ssh/config` (including `config.d` and
   `Include`), use `ProxyJump` chains or `ProxyCommand`, and confirm host keys on
   first connection.
-- **No prompt surgery.** The seven tools keep their official names and
-  schemas; routing depends only on the session workspace. Sandbox modes behave
-  the same as local.
+- **Workspace routing.** The seven tools retain their names. Read-only mode
+  blocks remote Bash and file mutations. In workspace-write mode, the file tools
+  restrict writes to workspace paths, but Bash has the SSH account's full permissions.
 - **Built for current DSH.** Hosts live in the 0.2 storage domain, the settings
   page uses the 0.2 primitives, and the client speaks Typert. A small pool
   reconnects, writes files atomically and falls back to `exec` when SFTP is
@@ -36,7 +36,7 @@ host. DSH itself stays on your laptop.
 ## Quick start
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.11
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
 ```
 
 Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
@@ -115,15 +115,10 @@ manual: install the new version, then restart. Settings → SSH shows the
 installed version and turns its footer into "Update available: vX.Y.Z" when the
 repository has a newer tag (checked at most once every 6 hours).
 
-Install a specific version by tag, or from the `.tgz` attached to the GitHub
-release. The auto-generated "Source code" archives on the release page are not
-installable packages.
+Install a specific version using its GitHub tag.
 
 ```bash
-# by tag
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.11
-# or the release asset (local file or URL)
-dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.9.tgz
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
 ```
 
 If the profile refuses to replace an installed copy, remove it first and add the
@@ -160,7 +155,7 @@ src/workspace/        router.js (placeholder paths), placeholder.js
 src/jobs.js           remote background jobs
 src/policy.js         sandbox fence
 src/compat/           UI bridge: remote Files sidebar + terminal
-test/                 343 unit tests (node:test)
+test/                 372 tests (node:test)
 ```
 
 Everything is in one small package: host entry, client bundle, tests and docs.
@@ -173,6 +168,18 @@ a small Typert remote (`ssh/listHosts`, `saveHost`, `deleteHost`,
 settings namespace is exposed to the wire.
 
 ## Known limitations
+
+- To disable the agent's remote Bash tool in all modes, set `enableRemoteBash: false`
+  in the SSH Toolkit host plugin configuration. This leaves the interactive Terminal available.
+  File path checks are lexical and do not resolve symlinks.
+- Saving an existing file preserves ordinary permission bits. A server without
+  atomic replacement support may reject an overwrite. The plugin leaves the
+  original in place. File ownership, ACLs and extended attributes may change.
+- Changing the host, port or username requires re-entering a saved password.
+  New calls use the updated destination. Already running jobs stay on the old one.
+- Foreground Bash keeps the last 1 MiB across stdout and stderr. Timeout or
+  cancellation requests TERM on the individual SSH channel. Remote signal
+  handling depends on the SSH server.
 
 - Passwords are stored **in plaintext** in `dsh_ssh_hosts.json` (the same
   trade-off as upstream). Prefer keys; the private key itself is never copied.
@@ -202,12 +209,13 @@ polls metadata every 3s, so a slow link takes a moment on first load.
 
 **Terminal asks for a password or a host-key confirmation.** It is a plain local
 `ssh -tt`; OpenSSH handles auth. Key/agent auth does not prompt. The terminal's
-`known_hosts` is the system one, separate from the plugin's TOFU dialog in
-Settings.
+`known_hosts` is the system one. The plugin uses the same default file unless
+you configure a custom known-hosts path.
 
 **Does opening a huge file download all of it?** No. Text previews fetch the
 current page with a remote `awk` window (falling back to a 32 MB-capped full
-read); image/PDF previews are bounded full reads.
+read). Image and PDF range requests fetch the requested bytes. Whole-file
+previews and individual ranges are capped at 32 MiB by default.
 
 **Where does an uploaded file go?** Into the remote workspace root, with
 collision-safe names (`report (1).pdf`). A local staged copy is kept for the
@@ -219,7 +227,6 @@ model's attachment card. Uploads are buffered in memory and capped at 256 MiB.
 pnpm install
 pnpm test          # node --test test/*.test.js
 pnpm selfcheck     # validates the client bundle + Typert descriptors
-pnpm pack          # produces the publishable tarball
 ```
 
 The client bundle is hand-authored (`client.js`) and mirrors the Typert

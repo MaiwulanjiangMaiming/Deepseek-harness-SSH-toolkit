@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -24,32 +27,26 @@ jobs:
       - run: pnpm test
       - run: pnpm selfcheck
 
-  pack:
-    runs-on: ubuntu-latest
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: test
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
         with:
-          version: 11
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm pack
-      # A tag is a release: publish the installable .tgz next to GitHub's source
-      # archives, so users can `dsh plugin add <tarball URL>` instead of cloning.
-      - name: Attach the tarball to the GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+          persist-credentials: false
+      - name: Publish release notes for the tested tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" ./*.tgz --clobber
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tarball
-          path: "*.tgz"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            exit 0
+          fi
+          notes=".github/releases/$GITHUB_REF_NAME.md"
+          if [[ -f "$notes" ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi

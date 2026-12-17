@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSpawnCommand, buildKillTreeCommand, buildAliveProbeCommand,
-  buildForegroundTreeKillCommand, parseSpawnPid, createRemoteBashJobHooks,
+  parseSpawnPid, createRemoteBashJobHooks,
   defaultRemoteJobDir,
 } from '../src/jobs.js';
 
@@ -38,7 +38,7 @@ function makeFakeConn({ pid = 4242, spawnStdout = pid + '\n', aliveCount = Infin
     _killCalls: killCalls,
     setFile,
     async exec(cmd) {
-      if (/^setsid\s/.test(cmd)) return { code: 0, stdout: spawnStdout, stderr: '' };
+      if (/^umask 077; setsid\s/.test(cmd)) return { code: 0, stdout: spawnStdout, stderr: '' };
       if (/^kill -TERM/.test(cmd)) { killCalls.push(cmd); return { code: 0, stdout: '', stderr: '' }; }
       if (/^kill -0/.test(cmd)) {
         aliveProbes += 1;
@@ -55,8 +55,8 @@ function makeFakeConn({ pid = 4242, spawnStdout = pid + '\n', aliveCount = Infin
 // ── Command assembly pure functions ─────────────────────────────────────────
 test('buildSpawnCommand: setsid + cd embedded bash -c + log/status redirect + echo $!', () => {
   const cmd = buildSpawnCommand({ cmd: 'echo hi', cwd: '/tmp/w', logPath: '/tmp/w/x.log', statusPath: '/tmp/w/x.status' });
-  assert.ok(cmd.startsWith('setsid bash -c '));
-  assert.ok(cmd.includes('( echo hi )'));            // cd embedded inside bash -c, not outer chain
+  assert.ok(cmd.startsWith('umask 077; setsid bash -c '));
+  assert.ok(cmd.includes('&& bash -c') && cmd.includes('echo hi'));            // cd embedded inside bash -c, not outer chain
   assert.ok(cmd.includes('/tmp/w/x.status'));        // status file redirect
   assert.ok(cmd.includes('/tmp/w/x.log'));           // log redirect
   assert.ok(cmd.includes('2>&1 </dev/null'));        // detached from channel
@@ -91,13 +91,11 @@ test('buildAliveProbeCommand: kill -0 liveness probe', () => {
   assert.ok(cmd.includes('echo ALIVE'));
 });
 
-test('buildForegroundTreeKillCommand: exact cmdline match with regex escaping', () => {
-  const cmd = buildForegroundTreeKillCommand('sleep 4 && echo (x).*', '/tmp/w');
-  assert.ok(cmd.includes('pkill -TERM -f '));
-  assert.ok(cmd.includes('\('));  // meta chars escaped
-  assert.ok(cmd.includes('\.'));
-  const cmd2 = buildForegroundTreeKillCommand('sleep 5', '');
-  assert.match(cmd2, /cd sleep 5/); // without cwd no 'cd <cwd> && ' prefix
+test('buildSpawnCommand: macOS fallback uses a dedicated bash process group', () => {
+  const cmd = buildSpawnCommand({ cmd: 'pwd', cwd: '/tmp', logPath: '/tmp/log', statusPath: '/tmp/status', setsid: false });
+  assert.match(cmd, /set -m/);
+  assert.doesNotMatch(cmd, /setsid/);
+  assert.match(cmd, /echo \$!/);
 });
 
 test('defaultRemoteJobDir: per-host isolated directory', () => {
@@ -241,11 +239,11 @@ test('createRemoteBashJobHooks: mkdir -p jobDir before spawn', async () => {
   // The jobDir is created idempotently before spawn so log/status redirects land on disk.
   const calls = [];
   const conn = makeFakeConn();
-  conn.exec = async (cmd) => { calls.push(cmd); if (/^mkdir -p /.test(cmd)) return { code: 0, stdout: '', stderr: '' }; return { code: 0, stdout: '4242\n', stderr: '' }; };
+  conn.exec = async (cmd) => { calls.push(cmd); if (/^umask 077 && mkdir -p /.test(cmd)) return { code: 0, stdout: '', stderr: '' }; return { code: 0, stdout: '4242\n', stderr: '' }; };
   const hooks = createRemoteBashJobHooks({ conn, cmd: 'x', cwd: '/tmp/w', hostId: 'u1', jobDir: '/tmp/dsh-ssh-jobs-u1', pollMs: 5 });
   await hooks._spawned;
-  assert.ok(/^mkdir -p '\/tmp\/dsh-ssh-jobs-u1'$/.test(calls[0]), 'first exec must be idempotent mkdir -p jobDir, got: ' + JSON.stringify(calls[0]));
-  assert.ok(/^setsid bash -c /.test(calls[1]), 'mkdir must be before spawn, got: ' + JSON.stringify(calls[1]));
+  assert.ok(/^umask 077 && mkdir -p '\/tmp\/dsh-ssh-jobs-u1' && /.test(calls[0]), 'first exec must be idempotent mkdir -p jobDir, got: ' + JSON.stringify(calls[0]));
+  assert.ok(/^umask 077; setsid bash -c /.test(calls[1]), 'mkdir must be before spawn, got: ' + JSON.stringify(calls[1]));
   // Cleanup: write status to converge done to avoid hanging timers
   conn.setFile(hooks._meta.statusPath, '0');
   await hooks.done;

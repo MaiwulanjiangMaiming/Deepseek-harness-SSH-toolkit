@@ -291,9 +291,9 @@ export function mergeTestConfig(cfg, stored) {
     user,
     auth: auth ?? { type: 'key' },
   };
-  if (!c.knownHostsPath && s?.knownHostsPath) merged.knownHostsPath = s.knownHostsPath;
-  if (c.connectTimeoutMs === undefined && s?.connectTimeoutMs !== undefined) merged.connectTimeoutMs = s.connectTimeoutMs;
-  if (c.keepaliveIntervalMs === undefined && s?.keepaliveIntervalMs !== undefined) merged.keepaliveIntervalMs = s.keepaliveIntervalMs;
+  if (s?.knownHostsPath) merged.knownHostsPath = s.knownHostsPath;
+  if (c.connectTimeoutMs !== undefined || s?.connectTimeoutMs !== undefined) merged.connectTimeoutMs = c.connectTimeoutMs ?? s.connectTimeoutMs;
+  if (c.keepaliveIntervalMs !== undefined || s?.keepaliveIntervalMs !== undefined) merged.keepaliveIntervalMs = c.keepaliveIntervalMs ?? s.keepaliveIntervalMs;
   // Test the topology the form shows, not just the direct target: ProxyJump and
   // ProxyCommand have to travel with the test config or "Test connection" dials
   // the target directly and fails for hosts reachable only through the chain.

@@ -6,12 +6,13 @@ import { FsError } from '@deepseek-ai/dsh-fs';
 import { structuredPatch } from 'diff';
 import { basename, extname } from 'node:path';
 import { routeByCwd, resolveRemotePath } from '../src/workspace/router.js';
+import { remoteTextWindow } from '../src/compat/ui-bridge.js';
 import { mutationDenialMode, sandboxDenialError } from '../src/policy.js';
 
 export const READ_LIMIT = 2e3;
 export const READ_MAX_LINE_LENGTH = 2e3;
 export const READ_MAX_BYTES = 50 * 1024;
-export const STREAM_MIN_SIZE = 10 * 1024 * 1024;
+export const STREAM_MIN_SIZE = 256 * 1024;
 export const REMOTE_MAX_FILE_BYTES = 10 * 1024 * 1024;
 
 // local error formatter (mirrors tools.js toolErrorText; duplicated to keep fs domain self-contained)
@@ -240,12 +241,12 @@ function assertRemoteWritable(mode, resolvedRemotePath, remoteCwd) {
   const denied = mutationDenialMode(mode, resolvedRemotePath, remoteCwd);
   if (denied !== null) throw sandboxDenialError(denied, 'operation');
 }
-async function readRemoteText(fs, remotePath, maxBytes) {
-  const st = await fs.stat(remotePath);
+async function readRemoteText(fs, remotePath, maxBytes, info) {
+  const st = info ?? await fs.stat(remotePath);
   if (st === undefined) throw new FsError(`cannot read "${remotePath}": not found`, 'FS_NOT_FOUND');
   if (st.type !== 'file') throw new FsError(`cannot read "${remotePath}": not a regular file`, 'FS_NOT_REGULAR_FILE');
   if (st.size !== undefined && st.size > maxBytes) throw new FsError(`cannot read "${remotePath}": file too large (${st.size} bytes > ${maxBytes} limit)`, 'FS_TOO_LARGE');
-  const bytes = await fs.readBytes(remotePath);
+  const bytes = await fs.readBytes(remotePath, { length: maxBytes + 1 });
   if (bytes.length > maxBytes) throw new FsError(`cannot read "${remotePath}": file too large (> ${maxBytes} bytes)`, 'FS_TOO_LARGE');
   if (bytes.includes(0)) throw new FsError(`cannot read "${remotePath}": not a UTF-8 text file (contains NUL bytes)`, 'FS_NOT_TEXT');
   return { text: bytes.toString('utf8') };
@@ -290,14 +291,30 @@ export function createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abor
       try {
         const fs = await conn.fs();
         const remotePath = resolveRemotePath(input.filePath, route.remoteCwd, cwd);
-        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes);
+        const info = await fs.stat(remotePath);
+        if (info?.type === 'file' && info.size >= fsCaps.streamMinSize) {
+          // Reuse the Files line window for large logs. edit must still read
+          // the complete file before applying a replacement.
+          const cap = Math.max(fsCaps.maxBytes, 2 * 1024 * 1024);
+          const page = await remoteTextWindow(conn, remotePath, input.offset, input.limit, cap,
+            { includeTotal: true, signal: exec.signal });
+          if (page) {
+            const acc = { lines: [], totalLines: input.offset - 1, outputBytes: 0, truncatedByBytes: false };
+            const request = { ...input, maxLineLength: fsCaps.maxLineLength, maxBytes: fsCaps.maxBytes };
+            if (page.lines) for (const line of page.text.split('\n')) consumeLine(acc, stripCarriageReturn(line), request);
+            acc.totalLines = page.total;
+            finish(acc, request, remotePath);
+            return { path: remotePath, offset: input.offset, lines: acc.lines, totalLines: page.total };
+          }
+        }
+        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes, info);
         const window = await buildWindow([text], { offset: input.offset, limit: input.limit, maxLineLength: fsCaps.maxLineLength, maxBytes: fsCaps.maxBytes }, remotePath);
         return { path: remotePath, offset: input.offset, lines: window.lines, totalLines: window.totalLines };
       } catch (err) {
         if (err instanceof FsError) throw err;
         throw new Error(toolErrorText(err, route.hostId));
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentResult(_args, result) {
@@ -359,8 +376,8 @@ export function createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal,
         const existed = st !== undefined;
         let before = null;
         if (existed && (st.size === undefined || st.size <= fsCaps.remoteMaxFileBytes)) {
-          const bytes = await fs.readBytes(remotePath);
-          if (!bytes.includes(0)) before = normalizeLineEndings(bytes.toString('utf8'));
+          const bytes = await fs.readBytes(remotePath, { length: fsCaps.remoteMaxFileBytes + 1 });
+          if (bytes.length <= fsCaps.remoteMaxFileBytes && !bytes.includes(0)) before = normalizeLineEndings(bytes.toString('utf8'));
         }
         await fs.writeFileAtomic(remotePath, Buffer.from(input.content, 'utf8'));
         return { path: remotePath, operation: existed ? 'update' : 'create', before, after: normalizeLineEndings(input.content) };
@@ -368,7 +385,7 @@ export function createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal,
         if (err instanceof FsError) throw err;
         throw new Error(toolErrorText(err, route.hostId));
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall(args) {
@@ -427,7 +444,7 @@ export function createEditTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, 
         if (err instanceof FsError) throw err;
         throw new Error(toolErrorText(err, route.hostId));
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall(args) {
@@ -483,7 +500,7 @@ export function createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIf
         if (st === undefined) throw new FsError(`cannot read "${remotePath}": not found`, 'FS_NOT_FOUND');
         if (st.type !== 'file') throw new FsError(`cannot read "${remotePath}": not a regular file`, 'FS_NOT_REGULAR_FILE');
         if (st.size !== undefined && st.size > byteCap) throw new FsError(`cannot read "${remotePath}": image too large (${st.size} bytes > ${byteCap} limit)`, 'FS_TOO_LARGE');
-        const data = await fs.readBytes(remotePath);
+        const data = await fs.readBytes(remotePath, { length: byteCap + 1 });
         if (data.length > byteCap) throw new FsError(`cannot read "${remotePath}": image too large (> ${byteCap} bytes)`, 'FS_TOO_LARGE');
         const ref = await attachments.saveImage({ data, mediaType, name: basename(remotePath) });
         return { path: remotePath, image: { attachmentId: ref.attachmentId, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height, ...ref.name === void 0 ? {} : { name: ref.name } } };
@@ -491,7 +508,7 @@ export function createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIf
         if (err instanceof FsError) throw err;
         throw new Error(toolErrorText(err, route.hostId));
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall(args) {

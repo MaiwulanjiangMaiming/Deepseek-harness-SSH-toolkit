@@ -21,15 +21,15 @@
   右侧栏 Files、Terminal、上传和后台任务也都跟着同一个工作区走。
 - **直接用上现有 SSH 配置。** 导入 `~/.ssh/config`（含 `config.d`、`Include`），
   支持 `ProxyJump` 链路和 `ProxyCommand`，首次连接确认主机指纹。
-- **工具同名同参。** 七个工具保持官方名称和参数，路由只看会话工作区；三种 sandbox
-  模式对远端的拦截语义和本地一致。
+- **按工作区切换工具。** 七个工具沿用原名。只读模式禁止远端 Bash 和文件写入。
+  在工作区可写模式下，文件工具会检查写入路径，Bash 拥有 SSH 账号的全部权限。
 - **跟得上当前 DSH。** 主机存进 0.2 的 storage domain，设置页用 0.2 的 primitives，
   客户端走 Typert；连接池负责重连，文件原子写入，SFTP 不可用时回退到 `exec`。
 
 ## 快速开始
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.11
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
 ```
 
 完全退出并重新打开 DSH。然后打开 **设置 → SSH 连接**，导入配置或添加主机，测试连接，
@@ -100,14 +100,10 @@ DSH 只给官方插件提供自己的 Update 按钮，所以这里的更新是�
 设置 → SSH 底部会显示当前版本；仓库出现更新的 tag 时会变成「有新版本 vX.Y.Z」
 （最多 6 小时检查一次）。
 
-按 tag 安装指定版本，或用 Release 里附带的 `.tgz`。Release 页自动生成的
-“Source code” 压缩包不是可安装包。
+用 GitHub 标签安装指定版本。
 
 ```bash
-# 按 tag
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.11
-# 或 Release 附件（本地文件或 URL）
-dsh plugin --profile desktop add ~/Downloads/dsh-ssh-toolkit-1.4.9.tgz
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
 ```
 
 如果 profile 拒绝覆盖已安装的版本，先移除再加新的。
@@ -142,7 +138,7 @@ src/workspace/        router.js（占位路径）、placeholder.js
 src/jobs.js           远端后台任务
 src/policy.js         sandbox 围栏
 src/compat/           UI 桥接：右栏 Files / 终端
-test/                 343 个单元测试（node:test）
+test/                 372 项测试（node:test）
 ```
 
 整个项目就是一个小包：host 入口、client bundle、测试和文档都在里面，没有 monorepo 要翻。
@@ -153,6 +149,15 @@ test/                 343 个单元测试（node:test）
 namespace。
 
 ## 已知限制
+
+- 在插件的主机端配置里设置 `enableRemoteBash: false`，可关闭模型的远端 Bash 工具。
+  手动打开的终端仍可使用。文件工具只检查路径文本，不解析符号链接。
+- 覆盖保存会保留文件的普通读写和执行权限。服务器不支持原子替换时，覆盖操作可能报错，
+  原文件会保留。文件所有者、ACL 和扩展属性可能变化。
+- 修改主机地址、端口或用户名后，需要重新输入原先保存的口令。新操作使用新地址，
+  已经启动的任务继续在原主机运行。
+- 前台 Bash 保留标准输出和错误输出合计最后 1 MiB。取消或超时会向对应的 SSH 通道
+  发送 TERM，远端进程能否停止还取决于服务端对信号的支持。
 
 - 口令**明文**存在 `dsh_ssh_hosts.json`（和上游同样的取舍）；推荐用密钥，私钥本身不会被复制。
 - 终端的跳板链走本机 `ssh -J`，跳板机的认证来自系统 ssh 配置/agent；设置页存的口令只用于最终目标。
@@ -173,11 +178,10 @@ namespace。
 且当前用户可读。侧栏每 3 秒轮询一次元数据，网络很慢时首次加载会稍久。
 
 **终端里提示输入密码或确认主机指纹。** 终端就是本机的 `ssh -tt`，按 OpenSSH 的正常流程走；
-密钥/agent 认证不会弹密码。主机指纹的 `known_hosts` 与插件设置页的 TOFU 对话框是两套
-（终端用系统默认）。
+密钥/agent 认证不会弹密码。终端用系统默认的 `known_hosts`。插件默认也读写这份文件，可以为主机单独指定路径。
 
 **打开大文件会不会整份下载？** 不会。文本预览走远端 `awk` 只取当前页（失败时回退到受
-32MB 上限约束的整读）；图片/PDF 预览仍是受上限的整读。
+32 MiB 上限约束的整读）。图片和 PDF 的范围请求只读取指定字节，整读和单次分段默认上限均为 32 MiB。
 
 **上传的文件在哪？** 写进远端工作区根目录，重名自动变成 `report (1).pdf`；消息附件卡片
 同时保留一份本地暂存副本给模型使用。单次上传上限 256 MiB（当前在内存中缓冲）。
@@ -188,7 +192,6 @@ namespace。
 pnpm install
 pnpm test          # node --test test/*.test.js
 pnpm selfcheck     # 校验 client bundle 与 Typert 描述符
-pnpm pack          # 产出可发布 tarball
 ```
 
 客户端 bundle 是手写的（`client.js`），与 `src/remote/contract.js` 里的 Typert 契约

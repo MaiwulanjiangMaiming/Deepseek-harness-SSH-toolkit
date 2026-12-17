@@ -25,6 +25,8 @@
 // tabs/newlines are skipped (rare); the chunk size bounds stdout/memory of a
 // single exec.
 
+import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import { SshError, shellQuoteSingle } from './pool.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -67,16 +69,27 @@ export class ExecFs {
     return r;
   }
 
+  // Cache per SSH connection, not per fs() wrapper.
+  async _bsd() {
+    this.conn.fsPlatform ??= this._exec('uname -s', 'platform', '').then(r => r.stdout.trim(), err => {
+      this.conn.fsPlatform = undefined;
+      throw err;
+    });
+    return (await this.conn.fsPlatform) === 'Darwin';
+  }
+
   // Existence + type + size + mtime, all machine-readable (test/stat -c), no human output parsing.
   // Missing -> undefined; present -> { type, size, mtime }.
   async stat(p) {
     const q = shellQuoteSingle(p);
+    const metadata = await this._bsd()
+      ? "stat -L -f '%z%n%m%n%Lp' "
+      : "stat -L -c '%s\n%Y\n%a' ";
     const cmd = '( test -e ' + q + ' || { printf "MISSING\n"; exit 0; };'
       + ' if test -d ' + q + '; then printf "DIR\n";'
       + ' elif test -f ' + q + '; then printf "FILE\n";'
       + ' else printf "OTHER\n"; fi;'
-      + ' stat -c "%s" ' + q + ';'
-      + ' stat -c "%Y" ' + q + ' )';
+      + ' ' + metadata + q + ' )';
     const r = await this._exec(cmd, 'stat', p);
     const lines = r.stdout.split('\n');
     if (lines[0] === 'MISSING') return undefined;
@@ -85,6 +98,7 @@ export class ExecFs {
     const mtime = Number(lines[2]);
     return {
       type,
+      mode: /^[0-7]+$/.test(lines[3]) ? parseInt(lines[3], 8) : undefined,
       size: Number.isFinite(size) ? size : undefined,
       mtime: Number.isFinite(mtime) ? mtime : undefined,
     };
@@ -102,14 +116,19 @@ export class ExecFs {
     const total = st.size ?? 0;
     const start = Math.max(0, Number(opts.offset) || 0);
     const end = opts.length === undefined ? total : Math.min(total, start + Math.max(0, Number(opts.length) || 0));
+    const bsd = await this._bsd();
     const out = [];
     for (let off = start; off < end; off += chunk) {
       const n = Math.min(chunk, end - off);
-      const cmd = 'dd if=' + shellQuoteSingle(p)
+      const cmd = bsd
+        ? 'tail -c +' + (off + 1) + ' ' + shellQuoteSingle(p) + ' | head -c ' + n + ' | base64'
+        : 'dd if=' + shellQuoteSingle(p)
         + ' iflag=skip_bytes,count_bytes bs=131072 skip=' + off + ' count=' + n
         + ' 2>/dev/null | base64 -w0';
       const r = await this._exec(cmd, 'read', p);
-      if (r.stdout) out.push(Buffer.from(r.stdout.trim(), 'base64'));
+      const bytes = Buffer.from(r.stdout.trim(), 'base64');
+      if (bytes.length !== n) throw this._err('read', p, 'short read or file changed');
+      out.push(bytes);
     }
     return Buffer.concat(out);
   }
@@ -122,34 +141,38 @@ export class ExecFs {
   // (base64 -d append) then mv -f atomic publish; temp cleaned up on failure.
   // Each base64 chunk is a multiple of 4 chars, so it decodes independently and
   // appending concatenates into the full file.
-  async writeFileAtomic(p, data) {
+  async writeFileAtomic(p, data, { exclusive = false } = {}) {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    // Remote paths are always POSIX-style: hand-write dirname/basename (not node:path —
-    // on a Windows host path.join would emit backslash paths and drop tmp in the wrong dir).
-    const slash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-    const dir = slash >= 0 ? p.slice(0, slash + 1) : './';
-    const base = slash >= 0 ? p.slice(slash + 1) : p;
-    const tmp = dir + '.dsh-tmp-' + base + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+    const previous = await this.stat(p);
+    const exists = () => Object.assign(new Error('destination exists'), { code: 'EEXIST' });
+    if (exclusive && previous) throw exists();
+    if (previous && previous.type !== 'file') throw this._err('write', p, 'not a file');
+    const tmp = posix.join(posix.dirname(p), '.dsh-tmp-' + randomUUID());
+    const temp = shellQuoteSingle(tmp);
+    const target = shellQuoteSingle(p);
+    const decode = await this._bsd() ? 'base64 -D' : 'base64 -d';
+    await this._exec('umask 077 && set -C && : > ' + temp, 'write', tmp);
     try {
-      if (buf.length === 0) {
-        // No payload means no base64 chunks; create the temp file explicitly or the
-        // rename below fails on a remote without SFTP.
-        await this._exec(': > ' + shellQuoteSingle(tmp), 'write', tmp);
-      } else {
-        const b64 = buf.toString('base64'); // encode once, then slice into 4-aligned chunks
-        const chunkChars = Math.max(4, Math.floor(this.writeChunkBytes / 3) * 4);
-        for (let i = 0; i < b64.length; i += chunkChars) {
-          const piece = b64.slice(i, i + chunkChars);
-          const redir = i === 0 ? '>' : '>>';
-          const cmd = "printf '%s' " + shellQuoteSingle(piece) + ' | base64 -d ' + redir + ' ' + shellQuoteSingle(tmp);
-          await this._exec(cmd, 'write', tmp);
-        }
+      for (let i = 0; i < buf.length; i += this.writeChunkBytes) {
+        const piece = buf.subarray(i, i + this.writeChunkBytes).toString('base64');
+        await this._exec("printf '%s' " + shellQuoteSingle(piece) + ' | ' + decode + ' >> ' + temp, 'write', tmp);
       }
-      await this._exec('mv -f ' + shellQuoteSingle(tmp) + ' ' + shellQuoteSingle(p), 'rename', tmp + ' -> ' + p);
+      if (previous?.mode !== undefined) {
+        await this._exec('chmod ' + (previous.mode & 0o777).toString(8) + ' ' + temp, 'chmod', tmp);
+      }
+      if (exclusive) {
+        // link creates the destination only if it does not already exist.
+        try { await this._exec('test ! -d ' + target + ' && ln ' + temp + ' ' + target, 'link', p); }
+        catch (err) { if (await this.exists(p)) throw exists(); throw err; }
+      } else {
+        await this._exec('mv -f ' + temp + ' ' + target, 'rename', p);
+        return;
+      }
     } catch (err) {
-      await this.conn.exec('rm -f ' + shellQuoteSingle(tmp), { timeoutMs: this.timeoutMs }).catch(() => {});
+      await this.unlink(tmp).catch(() => {});
       throw err;
     }
+    await this.unlink(tmp).catch(() => {});
   }
 
   async rename(from, to) {
@@ -173,7 +196,9 @@ export class ExecFs {
   // List directory: find -printf machine-readable (type/size/mtime/name separated by '\t');
   // ordering matches upper-layer remote.js (which sorts: directories first, then name).
   async listDir(p) {
-    const cmd = 'find ' + shellQuoteSingle(p)
+    const cmd = await this._bsd()
+      ? 'find ' + shellQuoteSingle(p) + " -mindepth 1 -maxdepth 1 -exec stat -f '%HT\t%z\t%m\t%N' {} +"
+      : 'find ' + shellQuoteSingle(p)
       + " -mindepth 1 -maxdepth 1 -printf '%y\t%s\t%T@\t%f\n' 2>/dev/null";
     const r = await this._exec(cmd, 'readdir', p);
     const entries = [];
@@ -188,8 +213,8 @@ export class ExecFs {
       if (idx2 < 0 || idx3 < 0) continue; // missing columns (extreme names) -> drop the line (documented limitation)
       const sizeStr = rest.slice(0, idx2);
       const mtimeStr = rest.slice(idx2 + 1, idx3);
-      const name = rest.slice(idx3 + 1);
-      const type = y === 'd' ? 'dir' : y === 'f' ? 'file' : y === 'l' ? 'link' : 'other';
+      const name = posix.basename(rest.slice(idx3 + 1));
+      const type = ({ d: 'dir', Directory: 'dir', f: 'file', 'Regular File': 'file', l: 'link', 'Symbolic Link': 'link' })[y] ?? 'other';
       const mtime = Number(mtimeStr);
       entries.push({ name, type, size: Number(sizeStr), mtime: Number.isFinite(mtime) ? Math.trunc(mtime) : undefined });
     }

@@ -3,6 +3,7 @@
 // fields, and the connect failure path against 127.0.0.1:1.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { createHmac, createHash } from 'node:crypto';
@@ -50,9 +51,9 @@ test('shellQuoteSingle escapes single quotes and leaves plain text', () => {
 });
 
 test('buildRemoteCommand prefixes cd for cwd and passes through otherwise', () => {
-  assert.equal(buildRemoteCommand('echo hi', '/data/my dir'), "cd '/data/my dir' && echo hi");
+  assert.equal(buildRemoteCommand('echo hi', '/data/my dir'), "cd '/data/my dir' && exec bash -c 'echo hi'");
   assert.equal(buildRemoteCommand('echo hi'), 'echo hi');
-  assert.equal(buildRemoteCommand('ls -la', "/x/'y'"), "cd '/x/'\\''y'\\''' && ls -la");
+  assert.equal(buildRemoteCommand('ls -la', "/x/'y'"), "cd '/x/'\\''y'\\''' && exec bash -c 'ls -la'");
 });
 
 test('parseKnownHosts parses hosts, ports, markers; skips comments/blank', () => {
@@ -65,7 +66,7 @@ test('parseKnownHosts parses hosts, ports, markers; skips comments/blank', () =>
 
 test('knownHostsPatterns covers default and non-default ports', () => {
   assert.deepEqual(knownHostsPatterns('h', 22), ['h']);
-  assert.deepEqual(knownHostsPatterns('h', 2222), ['h', '[h]:2222']);
+  assert.deepEqual(knownHostsPatterns('h', 2222), ['[h]:2222']);
 });
 
 test('checkHostKey match/mismatch/unknown', () => {
@@ -394,4 +395,78 @@ test('SftpWrapper.readBytes reads from offset with a length bound', async () => 
   const out = await wrapper.readBytes('/x', { offset: 4, length: 6, chunk: 4, pipeline: 1 });
   assert.equal(out.toString('utf8'), '456789');
   assert.deepEqual(positions, [[4, 4], [8, 2]]);
+});
+
+test('revocation supersedes matches, with wildcard hosts, separate ports and CA records', () => {
+  const entries = parseKnownHosts(KH_SAMPLE + '\n@revoked * ssh-ed25519 ' + KEY_A);
+  assert.equal(checkHostKey('203.0.113.10', 22, BYTES_A, entries), 'revoked');
+  assert.throws(() => verifyHostKey('203.0.113.10', 22, BYTES_A, entries, { acceptNew: true }), /revoked/);
+  assert.equal(checkHostKey('other.example.com', 22, BYTES_A, parseKnownHosts(KH_SAMPLE)), 'unknown');
+  assert.equal(checkHostKey('203.0.113.10', 2222, BYTES_A, parseKnownHosts(KH_SAMPLE)), 'mismatch');
+  assert.equal(checkHostKey('203.0.113.10', 2223, BYTES_A, parseKnownHosts(KH_SAMPLE)), 'unknown');
+});
+
+test('only the exact hashed [host]:port entry matches', () => {
+  const h = '[port.example]:2222';
+  const digest = createHmac('sha1', HASH_SALT).update(h).digest('base64');
+  const entries = parseKnownHosts('|1|' + HASH_SALT_B64 + '|' + digest + ' ssh-ed25519 ' + KEY_A);
+  assert.equal(checkHostKey('port.example', 2222, BYTES_A, entries), 'match');
+  assert.equal(checkHostKey('port.example', 22, BYTES_A, entries), 'unknown');
+});
+
+function commandFixture() {
+  const conn = new SshConn({ id: 'mock' });
+  const stream = new EventEmitter();
+  const calls = [];
+  stream.stderr = new EventEmitter();
+  stream.signal = s => calls.push(s);
+  stream.close = () => { calls.push('close'); stream.emit('close', -1); };
+  conn._execChannel = async () => stream;
+  return { conn, stream, calls };
+}
+
+test('exec shares one output cap between both streams, including stderr before stdout', async () => {
+  for (const keepTail of [true, false]) {
+    const { conn, stream } = commandFixture();
+    const result = conn.exec('test', { maxStdoutBytes: 6, keepTail });
+    await Promise.resolve();
+    stream.stderr.emit('data', Buffer.from('abcdef'));
+    stream.emit('data', Buffer.from('1234'));
+    stream.emit('close', 0);
+    if (!keepTail) await assert.rejects(result, { stage: 'exec-output-overflow' });
+    else {
+      const r = await result;
+      assert.equal(r.stderr, 'ef');
+      assert.equal(r.stdout, '1234');
+      assert.deepEqual(r.truncated, { stdout: false, stderr: true });
+    }
+  }
+});
+
+test('timeout and abort only signal the active channel and finish once', async () => {
+  for (const cancel of [true, false]) {
+    const { conn, calls } = commandFixture();
+    const controller = new AbortController();
+    const pending = conn.exec('simulated', { timeoutMs: cancel ? 500 : 5, signal: controller.signal });
+    await Promise.resolve();
+    if (cancel) controller.abort();
+    await assert.rejects(pending, { stage: cancel ? 'exec-aborted' : 'exec-timeout' });
+    controller.abort();
+    assert.deepEqual(calls, ['TERM', 'close']);
+  }
+});
+
+test('SFTP fills short packets before assembling parallel ranges', async () => {
+  const source = Buffer.from('abcdefghijklmn');
+  const fs = new SftpWrapper({ hostId: 'test' }, {
+    open(p, flags, cb) { cb(null, 'handle'); },
+    read(h, buf, off, length, pos, cb) {
+      const n = Math.max(0, Math.min(length, 2, source.length - pos));
+      if (n) source.copy(buf, off, pos, pos + n);
+      setImmediate(() => cb(null, n));
+    },
+    close(h, cb) { cb(null); },
+  });
+  const out = await fs.readBytes('/file', { chunk: 5, pipeline: 4 });
+  assert.deepEqual(out, source);
 });
