@@ -134,7 +134,7 @@ function createPlaceholderDescriptor(client) {
   return descriptor(client, CREATE_PLACEHOLDER_METHOD, ['hostId', 'remotePath'], 'CreatePlaceholderResult');
 }
 
-// trustHostKey(hostId, rawKeyBase64, fingerprint): rawKeyBase64 is the base64 of the
+// The legacy hostId slot now carries an opaque handshake ticket. rawKeyBase64 is the base64 of the
 // key the user confirmed in the dialog; fingerprint is the SHA256 fingerprint shown
 // there (validated by the host before writing).
 function trustHostKeyDescriptor(client) {

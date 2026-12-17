@@ -66,12 +66,12 @@ export function createGlobTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('glob', args, exec);
       abortIfSignalled(exec);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
       const root = input.path === undefined ? route.remoteCwd : resolveRemotePath(input.path, route.remoteCwd, cwd);
       const cmd = buildRemoteGlobCommand(root, input.pattern);
       const matcher = rgGlobToRegExp(input.pattern);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId);
       try {
-        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes });
+        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes, signal: exec.signal });
         if (r.code !== 0) throw new SearchError('glob search failed on remote (exit ' + r.code + ', host ' + route.hostId + ')' + (r.stderr.trim() ? ': ' + r.stderr.trim().slice(0, 400) : ''), 'SEARCH_FAILED');
         const paths = [];
         for (const entry of parseGlobOutput(r.stdout)) {
@@ -82,7 +82,7 @@ export function createGlobTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
       } catch (err) {
         throw searchErrorFor(err, route.hostId, 'glob', cmd);
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall: presentGlobCall,
@@ -119,11 +119,11 @@ export function createGrepTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('grep', args, exec);
       abortIfSignalled(exec);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
       const root = input.path === undefined ? route.remoteCwd : resolveRemotePath(input.path, route.remoteCwd, cwd);
       const cmd = buildRemoteGrepCommand(root, input.pattern, input.include);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId);
       try {
-        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes });
+        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes, signal: exec.signal });
         if (r.code === 2) {
           const stderr = r.stderr.trim();
           if (/invalid|error|usage/i.test(stderr)) throw new SearchError('grep pattern rejected by remote grep (host ' + route.hostId + '): ' + stderr.slice(0, 400), 'SEARCH_INVALID_PATTERN');
@@ -138,7 +138,7 @@ export function createGrepTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
       } catch (err) {
         throw searchErrorFor(err, route.hostId, 'grep', cmd);
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall: presentGrepCall,

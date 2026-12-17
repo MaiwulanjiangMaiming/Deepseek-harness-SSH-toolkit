@@ -89,7 +89,7 @@ export function sshTerminalArgv(host, remoteCwd, jumpHosts = []) {
   }
   args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3');
   args.push(String(host.user) + '@' + String(host.host));
-  args.push('cd -- ' + shellQuote(remoteCwd) + ' && exec bash -l || exec sh -l');
+  args.push('cd -- ' + shellQuote(remoteCwd) + ' || exit 1; if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi');
   return argv0().concat(args);
 }
 
@@ -100,34 +100,54 @@ function argv0() {
 /** Pick a free file name in a remote directory (`report.pdf` → `report (1).pdf`). */
 export function uniqueUploadName(name, taken) {
   const safe = posix.basename(String(name || 'upload').replace(/\\/g, '/')).replace(/\u0000/g, '').trim() || 'upload';
+  if (safe === '.' || safe === '..') throw new Error('invalid upload name');
   const ext = posix.extname(safe);
   const stem = ext === '' ? safe : safe.slice(0, -ext.length);
   let candidate = safe;
-  for (let i = 1; i < 1000 && taken.has(candidate); i += 1) candidate = stem + ' (' + i + ')' + ext;
+  for (let i = 1; taken.has(candidate); i += 1) candidate = stem + ' (' + i + ')' + ext;
   return candidate;
 }
 
-/** Write uploaded bytes into the remote workspace and return the final remote path. */
+// Serialize competing names locally. The no-replace publish also handles a
+// second DSH instance (or an external writer) racing after listDir().
+const uploadQueues = new Map();
 export async function writeRemoteUpload(pool, hostId, dir, name, data) {
-  return withConn(pool, hostId, async (conn) => {
+  const key = JSON.stringify([hostId, dir, name]);
+  const previous = uploadQueues.get(key) ?? Promise.resolve();
+  const task = previous.catch(() => {}).then(() => withConn(pool, hostId, async conn => {
     const fs = await conn.fs();
-    const existing = new Set((await fs.listDir(dir)).map((entry) => entry.name));
-    const finalName = uniqueUploadName(name, existing);
-    const target = posix.join(dir, finalName);
-    await fs.writeFileAtomic(target, data);
-    return target;
-  });
+    const taken = new Set((await fs.listDir(dir)).map(entry => entry.name));
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const finalName = uniqueUploadName(name, taken);
+      const target = posix.join(dir, finalName);
+      try {
+        await fs.writeFileAtomic(target, data, { exclusive: true });
+        return target;
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        taken.add(finalName);
+      }
+    }
+    throw new Error('Could not reserve a unique remote filename');
+  }));
+  uploadQueues.set(key, task);
+  try { return await task; }
+  finally { if (uploadQueues.get(key) === task) uploadQueues.delete(key); }
 }
 
 /** Read one line window remotely without downloading the whole file (awk + stderr total). */
-export async function remoteTextWindow(conn, remotePath, offset, limit, maxBytes) {
+export async function remoteTextWindow(conn, remotePath, offset, limit, maxBytes, { includeTotal = false, signal } = {}) {
+  if (!Number.isSafeInteger(offset) || offset < 1 || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('workspace-file/invalid-range');
+  }
   const last = offset + limit - 1;
   const cmd = "LC_ALL=C awk -v s=" + offset + " -v e=" + last
     + " 'NR>=s && NR<=e {print} END {print NR > \"/dev/stderr\"}' " + shellQuote(remotePath);
   let out;
   try {
-    out = await conn.exec(cmd, { timeoutMs: 20000, maxStdoutBytes: Math.max(maxBytes + 65536, 131072) });
+    out = await conn.exec(cmd, { signal, timeoutMs: 20000, maxStdoutBytes: Math.max(maxBytes + 65536, 131072) });
   } catch {
+    signal?.throwIfAborted();
     return null; // awk missing / output overflow: caller falls back to a bounded full read
   }
   if (out.code !== 0) return null;
@@ -137,7 +157,8 @@ export async function remoteTextWindow(conn, remotePath, offset, limit, maxBytes
   if (text.endsWith('\n')) text = text.slice(0, -1);
   if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('workspace-file/too-large: page exceeds the ' + maxBytes + ' byte cap');
   if (text.includes('\u0000')) throw new Error('workspace-file/not-text: contains NUL bytes');
-  return { text, lines: text === '' ? 0 : text.split('\n').length, eof: last >= total };
+  return { text, lines: offset > total ? 0 : text.split('\n').length, eof: last >= total,
+    ...(includeTotal ? { total } : {}) };
 }
 
 /**
@@ -167,7 +188,7 @@ async function withConn(pool, hostId, fn) {
   try {
     return await fn(conn);
   } finally {
-    pool.release();
+    pool.release(conn);
   }
 }
 
@@ -229,7 +250,7 @@ function installWorkspaceFiles(service, pool, scope) {
       if (info.type !== 'file') throw new Error('workspace-file/not-file: "' + p + '"');
       // A remote awk window avoids downloading a multi-hundred-MB log just to
       // show its first page; fall back to a bounded full read when awk fails.
-      const window = await remoteTextWindow(conn, target.remotePath, offset, limit, config.maxBytes);
+      const window = await remoteTextWindow(conn, target.remotePath, offset, limit, config.maxBytes, { signal });
       if (window !== null) return { info, ...window };
       if (info.size !== undefined && info.size > config.maxFileBytes) throw new Error('workspace-file/too-large: "' + p + '"');
       const text = await fs.readText(target.remotePath);
@@ -255,24 +276,29 @@ function installWorkspaceFiles(service, pool, scope) {
       ? target
       : remoteTarget(fileScope?.workspaceRoot, path.resolve(path.dirname(options.baseFile), p));
     if (resolved === null) throw new Error('workspace-file/outside-workspace: "' + p + '"');
+    const offset = options?.range?.offset ?? 0;
+    const length = options?.range?.length;
+    if (!Number.isSafeInteger(offset) || offset < 0 ||
+        (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
+      throw new Error('workspace-file/invalid-range');
+    }
     const { info, data } = await withConn(pool, resolved.hostId, async (conn) => {
       const fs = await conn.fs();
       const st = await fs.stat(resolved.remotePath);
       if (st === undefined) throw new Error('workspace-file/not-found: "' + p + '"');
-      if (st.size !== undefined && st.size > config.maxFileBytes) throw new Error('workspace-file/too-large: "' + p + '"');
-      return { info: st, data: await fs.readBytes(resolved.remotePath) };
+      const requested = length ?? (st.size === undefined ? undefined : Math.max(0, st.size - offset));
+      if (requested > config.maxFileBytes) throw new Error('workspace-file/too-large: "' + p + '"');
+      const data = await fs.readBytes(resolved.remotePath, { offset, length: requested ?? config.maxFileBytes + 1 });
+      if (data.length > config.maxFileBytes) throw new Error('workspace-file/too-large: "' + p + '"');
+      return { info: st, data };
     });
-    const window = options?.range;
-    const offset = window?.offset ?? 0;
-    const length = window?.length ?? data.length;
-    const slice = data.subarray(offset, offset + length);
     return {
       absolutePath: resolved.localPath,
       version: versionOf(info),
       ...info.size === undefined ? {} : { bytes: info.size },
       offset,
-      data: slice,
-      eof: offset + slice.length >= (info.size ?? data.length),
+      data,
+      eof: info.size !== undefined ? offset + data.length >= info.size : length === undefined || data.length < length,
     };
   };
 
@@ -318,19 +344,20 @@ function installWorkspaceFiles(service, pool, scope) {
   return service;
 }
 
-/** Walk proxyJump references from the target upward (cycle-safe), nearest hop first. */
+/** ssh -J consumes hops starting from the local client, not the target. */
 export function jumpChain(getHost, host) {
   const chain = [];
   const seen = new Set([host?.id]);
   let current = host;
-  while (current && current.proxyJump && !seen.has(current.proxyJump)) {
-    const next = getHost(current.proxyJump);
-    if (!next) break;
-    seen.add(next.id);
-    chain.push(next);
-    current = next;
+  while (current?.proxyJump) {
+    const id = current.proxyJump;
+    if (seen.has(id)) throw new Error('ProxyJump cycle at "' + id + '"');
+    seen.add(id);
+    current = getHost(id);
+    if (!current) throw new Error('ProxyJump host "' + id + '" is not configured');
+    chain.push(current);
   }
-  return chain;
+  return chain.reverse();
 }
 
 function installTerminal(subprocess, pool) {
@@ -371,10 +398,10 @@ function installUploads(service, agents, pool) {
       chunks.push(bytes);
     }
     const data = Buffer.concat(chunks);
-    await writeRemoteUpload(pool, target.hostId, target.remotePath, request.name, data);
+    const remotePath = await writeRemoteUpload(pool, target.hostId, target.remotePath, request.name, data);
     // Keep the normal attachment receipt (the message card and the model request
     // still work) while the bytes also land in the remote workspace.
-    return original({ ...request, data: (async function* () { yield data; })() });
+    return original({ ...request, name: posix.basename(remotePath), data: (async function* () { yield data; })() });
   };
   Object.defineProperty(service, '__dshSshToolkitUpload', { value: true, enumerable: false });
   return service;

@@ -95,3 +95,13 @@ test('parseSshConfig exposes ProxyCommand so the importer can refuse it', () => 
   const hosts = parseSshConfig('Host legacy\n  HostName 192.0.2.6\n  User u\n  ProxyCommand ssh -W %h:%p bastion\n');
   assert.match(hosts[0].proxyCommand, /ProxyCommand|ssh -W/);
 });
+
+test('Host negations veto matching blocks and first matching option wins', () => {
+  const config = [
+    'Host prod-* !prod-dev', '  User deploy', '  Port 2222',
+    'Host prod-app prod-dev', '  User fallback',
+    'Host *', '  Port 2022',
+  ].join('\n');
+  assert.deepEqual(parseSshConfig(config).map(h => [h.alias, h.user, h.port]),
+    [['prod-app', 'deploy', 2222], ['prod-dev', 'fallback', 2022]]);
+});

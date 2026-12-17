@@ -89,6 +89,9 @@ export function routeByCwd(cwd, env) {
 // paths (everything inside a remote workspace is remote, matching the local
 // "byte-for-byte identical" semantics).
 export function resolveRemotePath(requestedPath, remoteCwd, placeholderCwd) {
+  if (placeholderCwd && path.isAbsolute(requestedPath) && path.relative(placeholderCwd, requestedPath) === '') {
+    return posix.normalize(remoteCwd);
+  }
   // On Windows the placeholder workspace cwd is a native local path
   // (C:\...\remote\<hostId>\<enc> or \...), for which posix.isAbsolute is false;
   // so the platform path.relative recognizes the "inside the placeholder root"

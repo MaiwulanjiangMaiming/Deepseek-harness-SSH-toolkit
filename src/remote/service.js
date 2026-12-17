@@ -12,6 +12,7 @@
 // password-auth host can be tested/saved even when the form left the password
 // blank; listHosts redacts before the value leaves the process.
 import { Service } from '@deepseek-ai/cordis';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol';
 import { SshError, HOST_KEY_UNKNOWN_STAGE, sshKeyFingerprint, sshKeyTypeFromBlob, appendKnownHost, defaultKnownHostsPath } from '../ssh/pool.js';
@@ -21,6 +22,16 @@ import { HOST_TYPERT_CONTRIBUTION, REMOTE_SERVICE, assertContributionShape } fro
 import { mergeTestConfig, mergeHostPatch, validateHostConfig, formatHostErrors, redactHosts, hostsSecretsList } from '../hosts/model.js';
 import { readHostsDoc } from '../hosts/domain.js';
 import { scanSshConfig as scanLocalSshConfig } from '../hosts/config-scan.js';
+
+// A saved password belongs to one SSH login. Renaming a host is harmless,
+// but testing or saving a different login must not silently send it the old secret.
+function checkPasswordTarget(previous, next, input) {
+  if (previous?.auth?.type !== 'password' || !previous.auth.password ||
+      next.auth?.type !== 'password' || input?.auth?.password) return;
+  if (previous.host !== next.host || (previous.port ?? 22) !== next.port || previous.user !== next.user) {
+    throw new Error('主机、端口或用户名已更改，请重新输入密码。Re-enter the password for the new SSH login.');
+  }
+}
 
 // ── TOFU host-side structured error surface ────────────────────────────────
 // The gateway (dsh-api-gateway) serializes only the message of a thrown error
@@ -142,6 +153,7 @@ export class SshRemoteService extends Service {
     this.typertRemote = bindTypertRemote(this, REMOTE_SERVICE);
     this.sshPool = sshPool;
     this.resolveStored = () => undefined;
+    this.pendingTrust = new Map(); // opaque ticket -> observed endpoint and key, never a password
     this.hostsTable = null; // opened dsh-ssh-hosts `hosts` table — set inside ctx.inject
     // workspaceRegistry resolved lazily (defaults to Cordis ctx.get; a test can inject a stub).
     // A placeholder workspace record's title must be written explicitly at creation
@@ -208,7 +220,7 @@ export class SshRemoteService extends Service {
    * gaps are filled from the stored (unredacted) settings value when present.
    * @returns { ok: true, banner? } | { ok: false, error }  (SshPool.testConnection)
    */
-  testConnection(request) {
+  async testConnection(request) {
     const req = request && typeof request === 'object' ? request : {};
     const cfg = req.cfg && typeof req.cfg === 'object' ? req.cfg : {};
     let stored;
@@ -217,7 +229,29 @@ export class SshRemoteService extends Service {
     } catch {
       stored = undefined;
     }
-    return this.sshPool.testConnection(mergeTestConfig(cfg, stored));
+    const effective = mergeTestConfig(cfg, stored);
+    checkPasswordTarget(stored, effective, cfg);
+    const result = await this.sshPool.testConnection(effective);
+    return result?.stage === HOST_KEY_UNKNOWN_STAGE ? this._offerTrust(result, effective) : result;
+  }
+
+  // Confirm the exact handshake, including a draft endpoint or a jump, without
+  // looking up a potentially different saved address when the user clicks OK.
+  _offerTrust(result, draft) {
+    const cfg = draft && result.hostId === draft.id ? draft : this.resolveStored(result.hostId);
+    if (!cfg || cfg.host !== result.host || (cfg.port ?? 22) !== result.port) {
+      throw new Error('SSH host configuration changed. Test the connection again.');
+    }
+    const now = Date.now();
+    for (const [key, entry] of this.pendingTrust) if (entry.expires <= now) this.pendingTrust.delete(key);
+    if (this.pendingTrust.size >= 128) this.pendingTrust.delete(this.pendingTrust.keys().next().value);
+    const trustId = randomUUID();
+    const { host, port, rawKeyBase64, fingerprint } = result;
+    this.pendingTrust.set(trustId, {
+      host, port, rawKeyBase64, fingerprint, expires: now + 300_000,
+      path: cfg.knownHostsPath || defaultKnownHostsPath(),
+    });
+    return { ...result, trustId };
   }
 
   /**
@@ -262,6 +296,7 @@ export class SshRemoteService extends Service {
     if (!table) throw new Error('saveHost: storage unavailable');
     const current = this.getStoredHost(hostId);
     const next = mergeHostPatch(current, patch, hostId);
+    checkPasswordTarget(current, next, patch);
     const checked = validateHostConfig(next);
     if (!checked.ok) throw new Error('saveHost: 主机配置无效 (' + formatHostErrors(checked.errors) + ')');
     try {
@@ -269,7 +304,17 @@ export class SshRemoteService extends Service {
     } catch (error) {
       throw this.wrapWriteError(error, '保存主机');
     }
+    await this._hostChanged(hostId);
     return { ok: true };
+  }
+
+  async _hostChanged(id) {
+    // A cached probe may use the changed host as a jump. Drop its generation
+    // so a late result cannot repopulate the cache for the new topology.
+    this.pendingTrust.clear();
+    this.presenceCache.clear();
+    this.presenceInflight.clear();
+    await this.sshPool?.invalidate?.(id);
   }
 
   /**
@@ -288,6 +333,7 @@ export class SshRemoteService extends Service {
     } catch (error) {
       throw this.wrapWriteError(error, '删除主机');
     }
+    await this._hostChanged(hostId);
     return { ok: true };
   }
 
@@ -314,37 +360,39 @@ export class SshRemoteService extends Service {
     const target = typeof path === 'string' ? path : '';
     if (!target) throw new SshError({ hostId: id, stage: 'sftp-readdir', message: 'listRemoteDir: remote path is required' });
     const aq = await acquireStoredOrHostKeyUnknown((h) => this._acquireStored(h), id);
-    if (aq.result === 'host-key-unknown') return hostKeyUnknownResult(aq.err); // TOFU: return a value, not throw (the gateway drops structured fields)
+    if (aq.result === 'host-key-unknown') return this._offerTrust(hostKeyUnknownResult(aq.err)); // TOFU: return a value, not throw (the gateway drops structured fields)
     const conn = aq.conn;
-    const fs = await conn.fs();
-    const entries = await fs.listDir(target);
-    return entries
-      .map((e) => ({ name: e.name, type: e.type, size: e.size, mtime: e.mtime }))
-      .sort((a, b) => {
-        const ad = a.type === 'dir' ? 0 : 1;
-        const bd = b.type === 'dir' ? 0 : 1;
-        if (ad !== bd) return ad - bd;
-        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-      });
+    try {
+      const fs = await conn.fs();
+      const entries = await fs.listDir(target);
+      return entries
+        .map((e) => ({ name: e.name, type: e.type, size: e.size, mtime: e.mtime }))
+        .sort((a, b) => {
+          const ad = a.type === 'dir' ? 0 : 1;
+          const bd = b.type === 'dir' ? 0 : 1;
+          if (ad !== bd) return ad - bd;
+          return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+        });
+    } finally { this.sshPool.release?.(conn); }
   }
 
   /**
    * Metadata for a single remote path. request = { hostId, path }.
    * @returns { type: 'directory'|'file'|'other', size?, mtime? } | null (missing).
-   * Does not use SftpWrapper.stat — it discards mtime; this reads the raw handle
-   * (ssh-core's SftpWrapper exposes this.sftp, an existing API surface).
    */
   async statRemote(hostId, path) {
     const id = hostId != null ? String(hostId) : '';
     const target = typeof path === 'string' ? path : '';
     if (!target) throw new SshError({ hostId: id, stage: 'sftp-stat', message: 'statRemote: remote path is required' });
     const aq = await acquireStoredOrHostKeyUnknown((h) => this._acquireStored(h), id);
-    if (aq.result === 'host-key-unknown') return hostKeyUnknownResult(aq.err); // TOFU: return a value, not throw
+    if (aq.result === 'host-key-unknown') return this._offerTrust(hostKeyUnknownResult(aq.err)); // TOFU: return a value, not throw
     const conn = aq.conn;
-    // Use conn.fs() uniformly (SFTP or exec fallback) and fs.stat directly (carries mtime; missing → undefined).
-    const fs = await conn.fs();
-    const st = await fs.stat(target);
-    return st === undefined ? null : st;
+    try {
+      // Use conn.fs() uniformly (SFTP or exec fallback) and fs.stat directly (carries mtime; missing → undefined).
+      const fs = await conn.fs();
+      const st = await fs.stat(target);
+      return st === undefined ? null : st;
+    } finally { this.sshPool.release?.(conn); }
   }
 
   /**
@@ -354,51 +402,39 @@ export class SshRemoteService extends Service {
   async resolveRemoteHome(hostId) {
     const id = hostId != null ? String(hostId) : '';
     const aq = await acquireStoredOrHostKeyUnknown((h) => this._acquireStored(h), id);
-    if (aq.result === 'host-key-unknown') return hostKeyUnknownResult(aq.err); // TOFU: return a value, not throw
+    if (aq.result === 'host-key-unknown') return this._offerTrust(hostKeyUnknownResult(aq.err)); // TOFU: return a value, not throw
     const conn = aq.conn;
-    const r = await conn.exec('echo $HOME', { timeoutMs: 15_000 });
-    if (r.code !== 0) {
-      throw new SshError({ hostId: id, stage: 'exec', message: 'resolveRemoteHome failed: exit ' + r.code + ': ' + r.stderr.trim() });
-    }
-    const home = r.stdout.trim();
-    if (!home || !home.startsWith('/')) {
-      throw new SshError({ hostId: id, stage: 'exec', message: 'resolveRemoteHome: unexpected $HOME value ' + JSON.stringify(home) });
-    }
-    return home;
+    try {
+      const r = await conn.exec('echo $HOME', { timeoutMs: 15_000 });
+      if (r.code !== 0) {
+        throw new SshError({ hostId: id, stage: 'exec', message: 'resolveRemoteHome failed: exit ' + r.code + ': ' + r.stderr.trim() });
+      }
+      const home = r.stdout.trim();
+      if (!home || !home.startsWith('/')) {
+        throw new SshError({ hostId: id, stage: 'exec', message: 'resolveRemoteHome: unexpected $HOME value ' + JSON.stringify(home) });
+      }
+      return home;
+    } finally { this.sshPool.release?.(conn); }
   }
 
-  /**
-   * Save trust for a host key the user confirmed (TOFU trust-save): append it to
-   * known_hosts. Inputs (passed back verbatim from what the frontend captured on
-   * failure) are hostId + rawKeyBase64 + fingerprint.
-   * TOCTOU guard: the key appended must be the exact one the user saw in the dialog —
-   * the host never re-handshakes to fetch the key; before writing, the raw key's
-   * fingerprint is checked against the confirmed fingerprint, and a mismatch is rejected.
-   * The path is host.knownHostsPath || defaultKnownHostsPath() (same as connect).
-   * appendKnownHost makes it idempotent (no duplicate when host+keytype+key exists).
-   * @returns { ok: true, path, appended, keyType }
-   */
-  async trustHostKey(hostId, rawKeyBase64, fingerprint) {
-    const id = hostId != null ? String(hostId) : '';
-    const cfg = this.resolveStored(id);
-    if (!cfg || typeof cfg !== 'object') {
-      throw new Error('trustHostKey: remote host "' + id + '" is not configured in dsh-ssh-hosts');
+  // The first wire position historically named hostId carries the handshake ticket.
+  async trustHostKey(trustId, rawKeyBase64, fingerprint) {
+    const ticket = this.pendingTrust.get(trustId);
+    if (!ticket || ticket.expires <= Date.now()) {
+      throw new Error('trustHostKey: confirmation expired. Test the connection again.');
     }
-    if (typeof rawKeyBase64 !== 'string' || rawKeyBase64 === '') {
-      throw new Error('trustHostKey: raw host key is required');
+    if (!rawKeyBase64 || rawKeyBase64 !== ticket.rawKeyBase64 || fingerprint !== ticket.fingerprint) {
+      throw new Error('trustHostKey: confirmation does not match the observed key');
     }
-    let key;
-    try { key = Buffer.from(rawKeyBase64, 'base64'); } catch { key = Buffer.alloc(0); }
-    if (!key || key.length === 0) throw new Error('trustHostKey: invalid raw host key');
-    // Fingerprint recheck: refuse a key whose fingerprint differs from the confirmed
-    // one, preventing a tampered/miswritten key from landing on disk.
-    const computed = sshKeyFingerprint(key);
-    if (typeof fingerprint === 'string' && fingerprint !== '' && computed !== fingerprint) {
-      throw new Error('trustHostKey: fingerprint does not match the confirmed key (refuse to write)');
+    const key = Buffer.from(rawKeyBase64, 'base64');
+    const keyType = sshKeyTypeFromBlob(key);
+    if (!keyType || key.toString('base64') !== rawKeyBase64 || sshKeyFingerprint(key) !== fingerprint) {
+      throw new Error('trustHostKey: invalid key or fingerprint');
     }
-    const keyType = sshKeyTypeFromBlob(key) || 'ssh-unknown';
-    const path = cfg.knownHostsPath || defaultKnownHostsPath();
-    const res = await appendKnownHost(path, cfg.host, cfg.port ?? 22, keyType, rawKeyBase64, { hostId: id });
+    this.pendingTrust.delete(trustId);
+    const { path, host, port } = ticket;
+    const res = await appendKnownHost(path, host, port, keyType, rawKeyBase64, { requireUnknown: true });
+    this.presenceCache.clear();
     return { ok: true, path, appended: res.appended, keyType };
   }
 
@@ -669,7 +705,7 @@ export class SshRemoteService extends Service {
     if (cached && Date.now() - cached.at < PRESENCE_TTL_MS) return cached.status;
     const inflight = this.presenceInflight.get(hostId);
     if (inflight !== undefined) return inflight;
-    const probe = (async () => {
+    const probe = Promise.resolve().then(async () => {
       let status = 'offline';
       try {
         const cfg = this.resolveStored(hostId);
@@ -680,9 +716,9 @@ export class SshRemoteService extends Service {
       } catch {
         status = 'offline';
       }
-      this.presenceCache.set(hostId, { at: Date.now(), status });
+      if (this.presenceInflight.get(hostId) === probe) this.presenceCache.set(hostId, { at: Date.now(), status });
       return status;
-    })();
+    });
     this.presenceInflight.set(hostId, probe);
     try {
       return await probe;

@@ -32,7 +32,7 @@ function makeFakeConn({ initial = {}, dirs = [] } = {}) {
       return run(0, b.subarray(skip, skip + count).toString('base64'));
     }
     // empty write: : > 'tmp'
-    m = /^: > ('[^']*')$/.exec(cmd);
+    m = /^(?:umask 077 && set -C && )?: > ('[^']*')$/.exec(cmd);
     if (m) { files.set(unquote(m[1]), Buffer.alloc(0)); return run(0); }
     // base64 chunked write/append: printf '%s' '<b64>' | base64 -d >|>> 'tmp'
     m = /^printf '%s' ('[^']*') \| base64 -d (>>|>) ('[^']*')$/.exec(cmd);

@@ -3,10 +3,12 @@
 //   SshError, shellQuoteSingle/buildRemoteCommand, known_hosts helpers,
 //   SshConn (exec / execStream / sftp), SshPool (acquire/release/invalidate/testConnection/dispose).
 import { Client } from 'ssh2';
-import { createHmac, createHash } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { createHmac, createHash, randomUUID } from 'node:crypto';
+import { matchesHost } from '../hosts/patterns.js';
+import { readFile, stat, appendFile, mkdir } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { Duplex } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { ExecFs } from './exec-fs.js'; // exec+base64 fallback used when SFTP is disabled
@@ -56,13 +58,13 @@ export function shellQuoteSingle(s) {
 }
 
 export function buildRemoteCommand(cmd, cwd) {
-  return cwd ? "cd " + shellQuoteSingle(cwd) + " && " + cmd : cmd;
+  return cwd ? 'cd ' + shellQuoteSingle(cwd) + ' && exec bash -c ' + shellQuoteSingle(cmd) : cmd;
 }
 
 // ---------- known_hosts ----------
 // Line: [marker] hostpat keytype base64key [comment]; hostpat = host | host:port | [host]:port | hashed | wildcard.
 // Supports exact host/port match plus OpenSSH hashed entries (|1|<saltB64>|<hashB64>,
-// HashKnownHosts yes). Wildcard host patterns remain unsupported (documented).
+// HashKnownHosts yes), wildcard patterns, negations and comma-separated aliases.
 export function parseKnownHosts(text) {
   const entries = [];
   for (const raw of String(text).split(/\r?\n/)) {
@@ -92,31 +94,27 @@ export function parseKnownHosts(text) {
 }
 
 export function knownHostsPatterns(host, port) {
-  const patterns = [host];
-  if (port && port !== 22) patterns.push('[' + host + ']:' + port);
-  return patterns;
+  return [port && port !== 22 ? '[' + host + ']:' + port : host];
 }
 
-// key: raw host key Buffer (ssh2 hostVerifier input). Returns 'match' | 'mismatch' | 'unknown'.
 export function checkHostKey(host, port, key, entries) {
-  const patterns = knownHostsPatterns(host, port);
+  const [endpoint] = knownHostsPatterns(host, port);
   const b64 = key.toString('base64');
-  let seen = false;
+  let result = 'unknown';
   for (const e of entries) {
-    if (e && e.hashed) {
-      // OpenSSH hashed host: digest = HMAC-SHA1(key=salt, msg=host), stored base64.
-      const digest = createHmac('sha1', Buffer.from(e.hashedSalt, 'base64')).update(host).digest('base64');
-      if (digest === e.hashedHash) {
-        seen = true;
-        if (e.key === b64) return 'match';
-      }
+    if (!e || e.marker === '@cert-authority') continue;
+    const matches = e.hashed
+      ? createHmac('sha1', Buffer.from(e.hashedSalt, 'base64')).update(endpoint).digest('base64') === e.hashedHash
+      : matchesHost(e.hostPat.split(','), endpoint);
+    if (!matches) continue;
+    if (e.marker === '@revoked') {
+      if (e.key === b64) return 'revoked';
       continue;
     }
-    if (!patterns.includes(e.hostPat)) continue;
-    seen = true;
-    if (e.key === b64) return 'match';
+    if (e.key === b64) result = 'match';
+    else if (result === 'unknown') result = 'mismatch';
   }
-  return seen ? 'mismatch' : 'unknown';
+  return result;
 }
 
 // OpenSSH-style SHA256 fingerprint: base64(SHA256(rawKey)) without trailing '=' padding,
@@ -165,7 +163,7 @@ export function verifyHostKey(host, port, key, entries, opts = {}) {
   throw new SshError({
     hostId: opts.hostId ?? '',
     stage: 'verify-host-key',
-    message: 'host key mismatch for ' + addr + where,
+    message: (v === 'revoked' ? 'revoked host key for ' : 'host key mismatch for ') + addr + where,
   });
 }
 
@@ -223,17 +221,17 @@ export async function appendKnownHost(path, host, port, keyType, keyBase64, opts
       });
     }
   }
-  const patterns = knownHostsPatterns(host, port);
-  for (const e of parseKnownHosts(text)) {
-    if (e && e.hashed) continue; // hashed entries cannot be compared as plaintext; skip
-    if (patterns.includes(e.hostPat) && e.keyType === keyType && e.key === keyBase64) {
-      return { appended: false, path };
-    }
+  if (/[\s,*?!|#@]/.test(host) || !/^[\w.@+-]+$/.test(keyType) || !/^[A-Za-z0-9+/]+={0,2}$/.test(keyBase64)) {
+    throw new SshError({ stage: 'trust-host-key', message: 'invalid known_hosts fields' });
   }
+  const status = checkHostKey(host, port, Buffer.from(keyBase64, 'base64'), parseKnownHosts(text));
+  if (status === 'revoked' || (opts.requireUnknown && status === 'mismatch')) {
+    throw new SshError({ stage: 'trust-host-key', message: 'host key revoked or changed since confirmation' });
+  }
+  if (status === 'match') return { appended: false, path };
   const line = knownHostsLine(host, port, keyType, keyBase64);
-  const body = text.trim();
-  const next = (body === '' ? '' : (text.endsWith('\n') ? text : text + '\n')) + line + '\n';
-  await writeFile(fp, next, 'utf8');
+  if (fp === defaultKnownHostsPath()) await mkdir(os.homedir() + '/.ssh', { recursive: true, mode: 0o700 });
+  await appendFile(fp, (text && !text.endsWith('\n') ? '\n' : '') + line + '\n', { mode: 0o600 });
   return { appended: true, path };
 }
 
@@ -251,7 +249,7 @@ export class SshConn {
     this._dead = false; // becomes true when the underlying ssh2 client emits close unexpectedly
     this.busy = 0; // in-flight exec/execStream calls; the pool never evicts a busy connection
     this.lastUsed = Date.now();
-    this.isJump = false; // set when another host tunnels through this connection (never evict)
+    this.leases = 0; // callers, including live tunnels, keep their transport until release
     this._isClosing = false; // true while dispose() is intentionally closing the client
     // Called when the ssh2 client dies unexpectedly (keepalive failure, network drop, remote close).
     // Marks the connection as dead and clears cached state so the next connect() can rebuild.
@@ -263,6 +261,7 @@ export class SshConn {
       this._ready = null;
       this._sftpPromise = null;
       this._sftpUnavailable = false;
+      this.fsPlatform = undefined;
     };
   }
 
@@ -281,6 +280,7 @@ export class SshConn {
 
   async _loadPrivateKey() {
     const auth = this.cfg.auth;
+    if (auth?.type === 'password') return undefined;
     if (auth && auth.type === 'key' && auth.privateKeyPath) return readFile(expandHome(auth.privateKeyPath));
     // No explicit identity: prefer the agent, but fall back to the standard
     // ~/.ssh identities. The desktop app is launched by launchd and often has no
@@ -330,6 +330,7 @@ export class SshConn {
       // Track intentional close to avoid marking dispose as a dead connection.
       this._isClosing = false;
       this._dead = false;
+      this.fsPlatform = undefined;
       const { host, port = 22, user } = this.cfg;
       const opts = {
         host, port, username: user,
@@ -413,6 +414,7 @@ export class SshConn {
 
   async _doExecChannel(cmd, opts = {}) {
     this._ensureOpen();
+    opts.signal?.throwIfAborted();
     const full = buildRemoteCommand(cmd, opts.cwd);
     const stream = await new Promise((resolve, reject) => {
       let s;
@@ -461,46 +463,65 @@ export class SshConn {
   }
 
   async exec(cmd, opts = {}) {
+    opts.signal?.throwIfAborted();
     const stream = await this._execChannel(cmd, opts);
-    const out = [];
-    const errOut = [];
-    let outBytes = 0;
-    let errBytes = 0;
+    const limit = Math.max(0, opts.maxStdoutBytes ?? Infinity);
+    const chunks = [];
+    const truncated = { stdout: false, stderr: false };
+    let bytes = 0, first = 0;
     const settled = await new Promise((resolve, reject) => {
       let done = false;
-      const finish = (fn, value) => { if (done) return; done = true; if (timer) clearTimeout(timer); fn(value); };
+      const finish = (fn, value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        opts.signal?.removeEventListener('abort', abort);
+        fn(value);
+      };
+      const stop = (stage, message) => {
+        if (done) return;
+        finish(reject, new SshError({ hostId: this.id, stage, message }));
+        // SSH signals are scoped to this exec channel. Matching command strings
+        // with pkill could terminate a different session running the same job.
+        try { stream.signal?.('TERM'); } catch { /* server may not support signals */ }
+        try { stream.close(); } catch { /* already closed */ }
+      };
+      const abort = () => stop('exec-aborted', 'command cancelled');
       const timer = opts.timeoutMs
-        ? setTimeout(() => {
-            try { stream.close(); } catch { /* noop */ }
-            finish(reject, new SshError({ hostId: this.id, stage: 'exec-timeout', message: 'exec timed out after ' + opts.timeoutMs + 'ms: ' + cmd }));
-          }, opts.timeoutMs)
-        : null;
-      stream.on('data', (d) => {
-        outBytes += d.length;
-        if (opts.maxStdoutBytes !== undefined && outBytes > opts.maxStdoutBytes) {
-          // Large-output guard: abort once output exceeds the bound (the tool layer maps
-          // it to SEARCH_RAW_OUTPUT_OVERFLOW), preventing memory blowup.
-          try { stream.close(); } catch { /* noop */ }
-          finish(reject, new SshError({ hostId: this.id, stage: 'exec-output-overflow', message: 'exec output exceeded ' + opts.maxStdoutBytes + ' bytes: ' + cmd }));
+        ? setTimeout(() => stop('exec-timeout', 'exec timed out after ' + opts.timeoutMs + 'ms'), opts.timeoutMs)
+        : undefined;
+      const accept = (channel, data) => {
+        if (done || !data.length) return;
+        bytes += data.length;
+        if (bytes > limit && !opts.keepTail) {
+          stop('exec-output-overflow', 'exec output exceeded ' + limit + ' bytes');
           return;
         }
-        out.push(d);
-      });
-      stream.stderr.on('data', (d) => {
-        // Count stderr against the same bound: a command that floods stderr would
-        // otherwise grow the host heap without limit.
-        errBytes += d.length;
-        if (opts.maxStdoutBytes !== undefined && outBytes + errBytes > opts.maxStdoutBytes) {
-          try { stream.close(); } catch { /* noop */ }
-          finish(reject, new SshError({ hostId: this.id, stage: 'exec-output-overflow', message: 'exec output exceeded ' + opts.maxStdoutBytes + ' bytes: ' + cmd }));
-          return;
+        chunks.push({ channel, data });
+        // Retain the last N bytes in arrival order across both output streams.
+        while (bytes > limit) {
+          const item = chunks[first];
+          const drop = Math.min(item.data.length, bytes - limit);
+          truncated[item.channel] = true;
+          if (drop === item.data.length) chunks[first++] = null;
+          else item.data = item.data.subarray(drop);
+          bytes -= drop;
         }
-        errOut.push(d);
-      });
+        if (first > 1024 && first * 2 > chunks.length) { chunks.splice(0, first); first = 0; }
+      };
+      stream.on('data', d => accept('stdout', d));
+      stream.stderr.on('data', d => accept('stderr', d));
       stream.on('close', (c, sig) => finish(resolve, { code: c ?? -1, signal: sig ?? null }));
-      stream.on('error', (e) => finish(reject, new SshError({ hostId: this.id, stage: 'exec', message: e.message, cause: e })));
+      stream.on('error', e => finish(reject, new SshError({ hostId: this.id, stage: 'exec', message: e.message, cause: e })));
+      opts.signal?.addEventListener('abort', abort, { once: true });
+      if (opts.signal?.aborted) abort();
     });
-    return { code: settled.code, signal: settled.signal, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(errOut).toString('utf8') };
+    const output = { stdout: [], stderr: [] };
+    for (let i = first; i < chunks.length; i++) output[chunks[i].channel].push(chunks[i].data);
+    return {
+      ...settled, stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8'),
+      ...(opts.keepTail ? { truncated } : {}),
+    };
   }
 
   // Yields {stream:'stdout'|'stderr', chunk:Buffer}, then a final {exitCode:number}.
@@ -627,13 +648,12 @@ export class SftpWrapper {
         const type = typeof attrs.isDirectory === 'function'
           ? (attrs.isDirectory() ? 'directory' : attrs.isFile() ? 'file' : 'other')
           : 'other';
-        resolve({ type, size: attrs.size, mtime: attrs.mtime });
+        resolve({ type, size: attrs.size, mtime: attrs.mtime, ...(attrs.mode === undefined ? {} : { mode: attrs.mode }) });
       });
     });
   }
 
-  // Read the whole file as raw bytes (the maxBytes bound is decided by the caller
-  // after stat; this only does a full read).
+  // Read a raw byte range or the complete file when no length is provided.
   // Pipelined: several reads in flight concurrently, cutting throughput loss on
   // high-RTT links (a single readFile is a small-window serial round trip; ~1 MiB/s
   // on public internet; pipelining gives ~N×).
@@ -683,23 +703,29 @@ export class SftpWrapper {
             if (failed || done || eofSeen) break; // guards against an infinite loop under synchronous callbacks
             if (offset >= limit) { eofSeen = true; break; }
             const idx = slots.length;
-            const buf = Buffer.allocUnsafe(chunk);
+            const buf = Buffer.allocUnsafe(Math.min(chunk, limit - offset));
             slots.push({ buf, n: 0 });
             const pos = offset;
             const len = Math.min(chunk, limit - pos);
             offset += len;
             pending++;
-            this.sftp.read(handle, buf, 0, len, pos, (err2, bytesRead) => {
-              pending--;
+            // Servers may return a short DATA packet before EOF. Fill the
+            // remaining bytes of this slot before moving on to avoid gaps.
+            const readSlot = () => {
               if (failed || done) return;
-              if (err2) return fail(err2);
-              slots[idx].n = bytesRead;
-              if (bytesRead === 0) eofSeen = true;
-              // Refill before deciding we are done: with pipeline=1 the old order
-              // finished after the first chunk and truncated the read.
-              pump();
-              if (pending === 0 && !done) return finish();
-            });
+              const filled = slots[idx].n;
+              this.sftp.read(handle, buf, filled, len - filled, pos + filled, (err2, bytesRead) => {
+                if (failed || done) return;
+                if (err2) return fail(err2);
+                slots[idx].n += bytesRead;
+                if (bytesRead && slots[idx].n < len) return queueMicrotask(readSlot);
+                pending--;
+                if (bytesRead === 0) eofSeen = true;
+                pump();
+                if (pending === 0 && !done) finish();
+              });
+            };
+            readSlot();
           }
         };
         pump();
@@ -708,40 +734,33 @@ export class SftpWrapper {
     });
   }
 
-  // Atomic write: temp file in the same directory (owner-only) -> rename publish; temp cleaned up on failure.
-  writeFileAtomic(p, data) {
-    const dir = path.dirname(p);
-    const base = path.basename(p);
-    const tmp = path.join(dir, '.dsh-tmp-' + base + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
-    return new Promise((resolve, reject) => {
-      this.sftp.writeFile(tmp, data, (err) => {
-        if (err) return reject(this._wrap(err, 'sftp-write', tmp));
-        const retryAfterUnlink = (renameErr) => {
-          // OpenSSH's basic SSH_FXP_RENAME returns Failure when the target exists (when the
-          // posix-rename@openssh.com extension is not advertised). Fallback: unlink the
-          // target then retry rename (equivalent semantics; tiny non-atomic window; local
-          // fs atomic replace has no standard SFTP guarantee).
-          this.sftp.unlink(p, (err3) => {
-            if (err3 && err3.code !== 2 /* SSH_FX_NO_SUCH_FILE */) {
-              this.sftp.unlink(tmp, () => {});
-              return reject(this._wrap(renameErr, 'sftp-rename', tmp + ' -> ' + p));
-            }
-            this.sftp.rename(tmp, p, (err4) => {
-              if (err4) {
-                this.sftp.unlink(tmp, () => {});
-                return reject(this._wrap(err4, 'sftp-rename', tmp + ' -> ' + p));
-              }
-              resolve();
-            });
-          });
-        };
-        if (this.sftp.extensions?.['posix-rename@openssh.com'] === '1') {
-          this.sftp.ext_openssh_rename(tmp, p, (err2) => (err2 ? retryAfterUnlink(err2) : resolve()));
-        } else {
-          this.sftp.rename(tmp, p, (err2) => (err2 ? retryAfterUnlink(err2) : resolve()));
-        }
-      });
+  // A failed publish must leave the old file intact. Ordinary SFTP v3 RENAME
+  // refuses an existing destination on OpenSSH. Only the POSIX extension can
+  // replace it atomically. Never emulate replacement with unlink + rename.
+  async writeFileAtomic(p, data, { exclusive = false } = {}) {
+    const tmp = path.posix.join(path.posix.dirname(p), '.dsh-tmp-' + randomUUID());
+    const previous = await this.stat(p);
+    if (exclusive && previous) throw Object.assign(new Error('destination exists'), { code: 'EEXIST' });
+    const invoke = (method, ...args) => new Promise((resolve, reject) => {
+      this.sftp[method](...args, err => err ? reject(err) : resolve());
     });
+    let stage = 'sftp-write';
+    try {
+      await invoke('writeFile', tmp, data, { flag: 'wx', mode: 0o600 });
+      if (previous?.mode !== undefined) {
+        await invoke('chmod', tmp, previous.mode & 0o777);
+      }
+      stage = 'sftp-rename';
+      const extensions = this.sftp.extensions ?? this.sftp._extensions;
+      const replace = !exclusive && extensions?.['posix-rename@openssh.com'] === '1';
+      await invoke(replace ? 'ext_openssh_rename' : 'rename', tmp, p);
+    } catch (error) {
+      await invoke('unlink', tmp).catch(() => {});
+      if (exclusive && stage === 'sftp-rename' && await this.stat(p).catch(() => undefined)) {
+        throw Object.assign(new Error('destination exists'), { code: 'EEXIST' });
+      }
+      throw this._wrap(error, stage, p);
+    }
   }
 
   unlink(p) {
@@ -792,7 +811,7 @@ export async function defaultIdentity(home = os.homedir()) {
   return undefined;
 }
 
-// A full pool used to block forever (browse/probe acquires never call release()).
+// Active leases protect SFTP, background polling, exec and jump transports.
 // Instead, evict a connection that has been idle for a moment; only when every
 // connection is actively executing does the acquire wait, and then it fails with
 // a clear error rather than hanging the caller.
@@ -804,6 +823,8 @@ export class SshPool {
     this.maxConnections = options.maxConnections ?? 4;
     this.idleEvictMs = options.idleEvictMs ?? POOL_IDLE_EVICT_MS;
     this.capacityWaitMs = options.capacityWaitMs ?? POOL_CAPACITY_WAIT_MS;
+    this.pending = new Map(); // publish before the first await to coalesce concurrent opens
+    this.retired = new Set(); // changed configs drain existing operations only
     this.conns = new Map();  // hostId -> SshConn
     this.waiters = [];
     this.disposed = false;
@@ -812,7 +833,7 @@ export class SshPool {
 
   /** Build the transport factory for one host: ProxyCommand process, jump tunnel, or direct. */
   async _sock(cfg, seen) {
-    if (cfg.proxyCommand) {
+    if (cfg.proxyCommand && !cfg.proxyJump) {
       // Same trust model as OpenSSH: the command comes from the user's own host
       // configuration and runs through /bin/sh on this machine.
       return async () => spawnProxyCommand(cfg);
@@ -823,8 +844,7 @@ export class SshPool {
     const jumpConn = await this._acquire(jumpCfg, seen);
     // A live tunnel depends on this connection; evicting it would cut the target
     // session mid-run, so keep it out of the capacity eviction set.
-    jumpConn.isJump = true;
-    return async () => {
+    const tunnel = async () => {
       await jumpConn.connect(); // reconnect the jump if it dropped
       return new Promise((resolve, reject) => {
         jumpConn.client.forwardOut('127.0.0.1', 0, cfg.host, cfg.port ?? 22, (err, stream) => {
@@ -833,6 +853,8 @@ export class SshPool {
         });
       });
     };
+    tunnel.jump = jumpConn;
+    return tunnel;
   }
 
   async acquire(cfg) {
@@ -843,7 +865,7 @@ export class SshPool {
   _idleVictim(now) {
     let victim = null;
     for (const conn of this.conns.values()) {
-      if (!conn || conn.busy > 0 || conn.isJump) continue;
+      if (!conn || conn.busy > 0 || conn.leases > 0) continue;
       if (now - (conn.lastUsed || 0) < this.idleEvictMs) continue;
       if (victim === null || (conn.lastUsed || 0) < (victim.lastUsed || 0)) victim = conn;
     }
@@ -854,7 +876,7 @@ export class SshPool {
   _lruIdleVictim() {
     let victim = null;
     for (const conn of this.conns.values()) {
-      if (!conn || conn.busy > 0 || conn.isJump) continue;
+      if (!conn || conn.busy > 0 || conn.leases > 0) continue;
       if (victim === null || (conn.lastUsed || 0) < (victim.lastUsed || 0)) victim = conn;
     }
     return victim;
@@ -865,7 +887,11 @@ export class SshPool {
     for (const [key, value] of this.conns) {
       if (value === conn) this.conns.delete(key);
     }
+    this.retired.delete(conn);
+    const jump = conn.options?.sock?.jump;
     if (conn && typeof conn.dispose === 'function') await conn.dispose().catch(() => {});
+    if (jump) this.release(jump);
+    this.release();
   }
 
   /** Wake one waiter (capacity freed) or time out; false means nothing was released. */
@@ -899,6 +925,7 @@ export class SshPool {
       await this._waitForCapacity();
       // A waiter woken by dispose() must not proceed.
       if (this.disposed) throw new SshError({ hostId: cfg?.id ?? '', stage: 'pool-disposed', message: 'ssh pool is disposed' });
+      if (this.conns.size < this.maxConnections) return;
       victim = this._lruIdleVictim();
     }
     if (victim === null) {
@@ -911,58 +938,99 @@ export class SshPool {
     await this._evictConn(victim);
   }
 
-  /** Connect one host, tunnelling through its configured jump host first. */
   async _acquire(cfg, seen) {
-    if (this.disposed) throw new SshError({ hostId: cfg?.id ?? '', stage: 'pool-disposed', message: 'ssh pool is disposed' });
     const id = cfg.id ?? cfg.host;
-    if (seen.has(id)) throw new SshError({ hostId: id, stage: 'proxy-jump', message: 'ProxyJump cycle detected at "' + id + '"' });
-    seen.add(id);
-    const existing = this.conns.get(id);
-    if (existing) {
-      // Only an explicitly dead connection (close event fired) is invalidated and rebuilt.
-      // A missing client alone does not qualify: during an in-flight first connect the
-      // client is not yet created, and that acquire must reuse the pending connect()
-      // promise, not race it with a second connection.
-      if (existing._dead) {
-        await this.invalidate(id);
-      } else {
-        existing.lastUsed = Date.now();
-        return existing.connect(); // reuse open conn; idempotent connect()
-      }
+    if (this.disposed) throw new SshError({ hostId: id, stage: 'pool-disposed', message: 'ssh pool is disposed' });
+    // Check the complete chain before joining a pending dial. Concurrent roots
+    // with a cycle must never end up waiting on one another's promises.
+    const chain = new Set(seen);
+    for (let hop = cfg; hop; hop = hop.proxyJump && this.getHost(hop.proxyJump)) {
+      const key = hop.id ?? hop.host;
+      if (chain.has(key)) throw new SshError({ hostId: id, stage: 'proxy-jump', message: 'ProxyJump cycle at ' + key });
+      chain.add(key);
     }
-    await this._ensureCapacity(cfg);
-    const sock = await this._sock(cfg, seen);
-    const conn = new SshConn(cfg, { sock });
+    seen.add(id);
+    let conn = this.pending.get(id) ?? this.conns.get(id);
+    if (conn && (conn._dead || !isDeepStrictEqual(cfg, conn.cfg))) {
+      this.invalidate(id);
+      conn = undefined;
+    }
+    if (!conn) {
+      conn = new SshConn({ ...cfg, ...(cfg.auth && { auth: { ...cfg.auth } }) });
+      this.pending.set(id, conn);
+      conn.opening = this._open(conn, seen).finally(() => {
+        if (this.pending.get(id) === conn) this.pending.delete(id);
+        conn.opening = null;
+      });
+    }
+    conn.leases++;
     conn.lastUsed = Date.now();
-    this.conns.set(id, conn);
     try {
-      return await conn.connect();
+      await (conn.opening ?? conn.connect());
+      if (this.disposed || this.retired.has(conn)) {
+        throw new SshError({ hostId: id, stage: 'pool-invalidated', message: 'SSH configuration changed during connection' });
+      }
+      return conn;
     } catch (err) {
-      if (this.conns.get(id) === conn) this.conns.delete(id);
+      this.release(conn);
       throw err;
     }
   }
 
-  // Keep the connection open for reuse; wake one waiter (capacity freed).
+  async _open(conn, seen) {
+    const cfg = conn.cfg;
+    const id = cfg.id ?? cfg.host;
+    try {
+      conn.options.sock = await this._sock(cfg, seen);
+      // Check and insert synchronously. Recheck after every wait, including
+      // when another dial claimed an evicted slot first.
+      while (this.conns.size >= this.maxConnections) await this._ensureCapacity(cfg);
+      if (this.disposed || this.pending.get(id) !== conn) {
+        throw new SshError({ hostId: id, stage: 'pool-invalidated', message: 'SSH connection request expired' });
+      }
+      this.conns.set(id, conn);
+      await conn.connect();
+    } catch (error) {
+      await this._evictConn(conn);
+      throw error;
+    }
+  }
+
   release(conn) {
-    if (conn && typeof conn === 'object') conn.lastUsed = Date.now();
-    const w = this.waiters.shift();
-    if (w) w();
+    if (conn) {
+      conn.leases = Math.max(0, (conn.leases ?? 0) - 1);
+      conn.lastUsed = Date.now();
+      if (!conn.leases && this.retired.has(conn)) return this._evictConn(conn);
+    }
+    if (!conn || !conn.leases) this.waiters.shift()?.();
   }
 
   invalidate(hostId) {
-    const conn = this.conns.get(hostId);
-    if (!conn) return Promise.resolve();
-    this.conns.delete(hostId);
-    return conn.dispose().catch(() => {});
+    const affected = new Set([hostId]);
+    const all = new Map([...this.conns, ...this.pending]);
+    // A jump can itself have a jump. Retire dependants before accepting new work.
+    for (const id of affected) {
+      for (const [key, conn] of all) if (conn.cfg?.proxyJump === id) affected.add(key);
+    }
+    const closing = [];
+    for (const id of affected) {
+      const conn = all.get(id);
+      if (!conn) continue;
+      this.conns.delete(id);
+      this.pending.delete(id);
+      if (conn.leases) this.retired.add(conn);
+      else closing.push(this._evictConn(conn));
+    }
+    this.release();
+    return Promise.all(closing);
   }
 
   async testConnection(cfg) {
     const resolved = { ...cfg, connectTimeoutMs: cfg.connectTimeoutMs ?? 6_000 };
     const seen = new Set([resolved.id]);
-    const sock = await this._sock(resolved, seen);
-    const conn = new SshConn(resolved, { sock });
+    const conn = new SshConn(resolved);
     try {
+      conn.options.sock = await this._sock(resolved, seen);
       await conn.connect();
       const r = await conn.exec('echo ok', { timeoutMs: 5_000 });
       const ok = r.code === 0;
@@ -987,12 +1055,16 @@ export class SshPool {
       return { ok: false, error: err instanceof SshError ? err.message : String(err?.message ?? err) };
     } finally {
       await conn.dispose().catch(() => {});
+      if (conn.options.sock?.jump) this.release(conn.options.sock.jump);
     }
   }
 
   async dispose() {
     this.disposed = true;
-    await Promise.all([...this.conns.values()].map((c) => c.dispose().catch(() => {})));
+    const connections = new Set([...this.conns.values(), ...this.retired]);
+    this.pending.clear();
+    this.retired.clear();
+    await Promise.all([...connections].map(c => c.dispose().catch(() => {})));
     this.conns.clear();
     for (const w of this.waiters.splice(0)) w();
   }

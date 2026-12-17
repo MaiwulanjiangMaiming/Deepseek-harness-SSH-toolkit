@@ -6,7 +6,8 @@
 // Scope is deliberately read-only and conservative: Host blocks with a literal
 // alias are listed, wildcard-only blocks (`Host *`) only contribute defaults,
 // `Match` blocks are skipped, and the first value per option wins (OpenSSH
-// semantics). ProxyJump is reported but not imported — the plugin is single-hop.
+// semantics). A wildcard applies only to the aliases that it matches.
+import { matchesHost } from './patterns.js';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -67,28 +68,25 @@ export function parseSshConfig(text) {
     // Options before the first Host block are global; Match blocks are not modelled.
     if (inMatch) continue;
     const target = current ? current.options : globalOptions;
+    if (option.key === 'proxyjump' && target.proxycommand || option.key === 'proxycommand' && target.proxyjump) continue;
     if (!(option.key in target)) target[option.key] = option.value;
-  }
-
-  // `Host *` (and other wildcard-only blocks) act as defaults for every host,
-  // while a literal block's own values win over them.
-  const wildcardDefaults = {};
-  for (const block of blocks) {
-    if (block.patterns.length === 0 || !block.patterns.every((pattern) => WILDCARD.test(pattern))) continue;
-    for (const [key, value] of Object.entries(block.options)) {
-      if (!(key in wildcardDefaults)) wildcardDefaults[key] = value;
-    }
   }
 
   const hosts = [];
   const seen = new Set();
   for (const block of blocks) {
-    const aliases = block.patterns.filter((pattern) => pattern !== '' && !WILDCARD.test(pattern));
-    if (aliases.length === 0) continue; // `Host *` blocks only supply defaults
-    const options = { ...globalOptions, ...wildcardDefaults, ...block.options };
-    if (options.hostname && (WILDCARD.test(options.hostname) || options.hostname.includes('%'))) continue;
+    const aliases = block.patterns.filter(pattern => pattern && !WILDCARD.test(pattern));
     for (const alias of aliases) {
-      if (seen.has(alias) || alias.includes('%')) continue; // % tokens are not literal hosts
+      if (seen.has(alias) || alias.includes('%')) continue;
+      const options = { ...globalOptions };
+      for (const candidate of blocks) {
+        if (!matchesHost(candidate.patterns, alias)) continue;
+        for (const [key, value] of Object.entries(candidate.options)) {
+          if (key === 'proxyjump' && options.proxycommand || key === 'proxycommand' && options.proxyjump) continue;
+          if (!Object.hasOwn(options, key)) options[key] = value;
+        }
+      }
+      if (options.hostname && (WILDCARD.test(options.hostname) || options.hostname.includes('%'))) continue;
       // Without HostName each alias resolves to itself (OpenSSH behaviour).
       const host = options.hostname || alias;
       seen.add(alias);
@@ -98,8 +96,8 @@ export function parseSshConfig(text) {
         port: toPort(options.port),
         user: options.user || '',
         identityFile: options.identityfile || '',
-        proxyJump: options.proxyjump || '',
-        proxyCommand: options.proxycommand || '',
+        proxyJump: options.proxyjump?.toLowerCase() === 'none' ? '' : options.proxyjump || '',
+        proxyCommand: options.proxycommand?.toLowerCase() === 'none' ? '' : options.proxycommand || '',
       });
     }
   }

@@ -5,9 +5,9 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { parseExitStatus } from '@deepseek-ai/dsh-shell';
 import { escalationHintMarker, sandboxDenialMarker } from '@deepseek-ai/dsh-sandbox';
-import { routeByCwd } from '../src/workspace/router.js';
+import { routeByCwd, resolveRemotePath } from '../src/workspace/router.js';
 import { SshError } from '../src/ssh/pool.js';
-import { createRemoteBashJobHooks, defaultRemoteJobDir, killForegroundTree } from '../src/jobs.js';
+import { createRemoteBashJobHooks, defaultRemoteJobDir } from '../src/jobs.js';
 
 export const REMOTE_EXEC_DEFAULT_TIMEOUT = 60_000;
 
@@ -40,6 +40,7 @@ export function renderResult(result, escalationModes = []) {
     markers.push(sandboxDenialMarker(result.sandbox.mode));
     if (escalationModes.length > 0) markers.push(escalationHintMarker("command"));
   }
+  if (result.aborted) markers.push('[cancelled]');
   if (result.timedOut) markers.push(`[timed out after ${result.timeoutMs}ms]`);
   if (result.signal !== null) markers.push(`[killed by signal: ${result.signal}]`);
   else if (result.exitCode !== 0) markers.push(`[exit code: ${result.exitCode}]`);
@@ -52,7 +53,7 @@ export function bashDescription(backgroundEnabled, escalationModes) {
   const background = backgroundEnabled
     ? "Set `run_in_background: true` for long-running commands: the call returns a job id immediately; read its output with `job_output` and stop it with `job_kill`."
     : "Background execution is not available; long-running commands must finish within the timeout.";
-  const base = `Execute a bash command (\`bash -c\`) and return its stdout/stderr. Each call runs in a fresh shell: no state (cwd, variables, functions) persists between calls — pass \`workdir\` instead of using \`cd\`. Non-zero exits are reported as \`[exit code: N]\`. Current harness environment facts are exposed through managed \`$DSH_*\` variables; inspect them when needed. Commands may run under a file sandbox; a blocked file operation is reported as \`[sandbox: file access denied under <mode> mode]\` — a policy denial, not a bug in the command; do not retry another way. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. ` + background + ' In a remote (SSH) workspace there is no sandbox runner on the remote host, so the file-policy write boundary is not enforced per-file there: under read-only the remote command is refused outright, and under workspace-write it runs with the remote user\'s full privileges.';
+  const base = `Execute a bash command (\`bash -c\`) and return its stdout/stderr. Each call runs in a fresh shell: no state (cwd, variables, functions) persists between calls — pass \`workdir\` instead of using \`cd\`. Non-zero exits are reported as \`[exit code: N]\`. Current harness environment facts are exposed through managed \`$DSH_*\` variables; inspect them when needed. Commands may run under a file sandbox; a blocked file operation is reported as \`[sandbox: file access denied under <mode> mode]\` — a policy denial, not a bug in the command; do not retry another way. The most recent 1 MiB of combined stdout and stderr is retained. ` + background + ' In a remote (SSH) workspace there is no sandbox runner on the remote host, so the file-policy write boundary is not enforced per-file there: under read-only the remote command is refused outright, and under workspace-write it runs with the remote user\'s full privileges.';
   if (escalationModes.length === 0) return base;
   return base + " Attempting a command the sandbox may deny is safe and expected: run it and read the marker rather than assuming the denial. When a command is denied and a wider mode would let it succeed, escalate immediately in the same turn — the one sanctioned exception to a denial: retry the exact same command once with `sandbox_permissions` (the narrowest wider mode that suffices) plus a one-sentence `justification`. Do not detour through chat to ask permission first — the approval prompt raised by that retry is how the user consents. If the session states approval prompts are disabled, there is no exception: a denial is final — do not set `sandbox_permissions`. Never escalate speculatively: ground the request in a real denial — normally the one this command just hit; escalating up front is fine only when this session already denied the same access. A rejected escalation is final for that command — stop and explain, never work around it — but it does not forbid attempting or escalating other commands later.";
 }
@@ -124,27 +125,32 @@ export async function startRemoteBackground(ctx, exec, args, route, acquireRemot
     return { pool, conn };
   });
   const { pool, conn } = await acquire(ctx, route.hostId);
+  let handedOff = false;
   try {
+    abortIfSignalled?.(exec);
     const jobId = jobs.start({
       kind: 'bash',
       label: args.command,
       ...exec.agent ? { owner: exec.agent } : {},
-      run: () => createRemoteBashJobHooks({
-        conn,
-        cmd: args.command,
-        cwd: route.remoteCwd,
-        hostId: route.hostId,
-        jobDir: defaultRemoteJobDir(route.hostId),
-      }),
+      run: () => {
+        const hooks = createRemoteBashJobHooks({
+          conn, cmd: args.command, cwd: route.remoteCwd, hostId: route.hostId,
+          jobDir: defaultRemoteJobDir(route.hostId),
+        });
+        handedOff = true;
+        const release = () => pool.release(conn);
+        hooks.done.then(release, release);
+        return hooks;
+      },
     });
     return { kind: 'background', jobId };
   } finally {
-    pool.release();
+    if (!handedOff) pool.release(conn);
   }
 }
 
 // ── bash tool factory ──────────────────────────────────────────────────
-export function createBashTool({ ctx, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }) {
+export function createBashTool({ ctx, enableRemoteBash = true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }) {
   return defineTool({
     name: 'bash',
     description: bashDescription(backgroundEnabled, bashEscalationModes),
@@ -184,32 +190,38 @@ export function createBashTool({ ctx, backgroundEnabled, bashEscalationModes, de
       abortIfSignalled(exec);
       const mode = await resolveRemoteEffectiveMode(ctx, exec, args, 'bash', bashEscalationModes, 'command');
       const timeoutMs = args.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT;
-      if (mode === 'read-only') {
-        return { kind: 'foreground', exitCode: null, signal: null, timedOut: false, aborted: false, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, sandbox: { mode: 'read-only', denied: true } };
+      if (!enableRemoteBash) throw new Error('Remote Bash is disabled in SSH Toolkit settings');
+      if (mode !== 'workspace-write' && mode !== 'danger-full-access') {
+        return { kind: 'foreground', exitCode: null, signal: null, timedOut: false, aborted: false, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, sandbox: { mode: mode || 'unknown', denied: true } };
       }
+      if (args.workdir) route.remoteCwd = resolveRemotePath(args.workdir, route.remoteCwd, cwd);
       if (args.run_in_background === true) {
         if (!backgroundEnabled) throw new Error("run_in_background is disabled for this deployment (enableRunInBackground: false)");
         return startRemoteBackground(ctx, exec, args, route, acquireRemote, abortIfSignalled);
       }
       const { pool, conn } = await acquireRemote(ctx, route.hostId);
       try {
-        const r = await conn.exec(args.command, { cwd: route.remoteCwd, timeoutMs });
+        abortIfSignalled(exec);
+        const r = await conn.exec(args.command, {
+          cwd: route.remoteCwd, timeoutMs, signal: exec.signal, maxStdoutBytes: 1024 * 1024, keepTail: true,
+        });
         return {
           kind: 'foreground',
           exitCode: r.code === -1 ? null : r.code,
           signal: r.signal ?? null,
           timedOut: false, aborted: false, timeoutMs,
-          stdout: { text: r.stdout, truncated: false },
-          stderr: { text: r.stderr, truncated: false },
+          stdout: { text: r.stdout, truncated: r.truncated?.stdout ?? false },
+          stderr: { text: r.stderr, truncated: r.truncated?.stderr ?? false },
         };
       } catch (err) {
-        if (err instanceof SshError && err.stage === 'exec-timeout') {
-          await killForegroundTree(conn, args.command, route.remoteCwd);
-          return { kind: 'foreground', exitCode: null, signal: null, timedOut: true, aborted: false, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
+        if (err?.name === 'AbortError') throw err;
+        if (err instanceof SshError && ['exec-timeout', 'exec-aborted'].includes(err.stage)) {
+          const aborted = err.stage === 'exec-aborted';
+          return { kind: 'foreground', exitCode: null, signal: null, timedOut: !aborted, aborted, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
         }
         throw new Error(toolErrorText(err, route.hostId, 'command: ' + args.command));
       } finally {
-        pool.release();
+        pool.release(conn);
       }
     },
     presentCall: presentBashCall,

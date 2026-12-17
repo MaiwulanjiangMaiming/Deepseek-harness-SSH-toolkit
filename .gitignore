@@ -6,3 +6,24 @@ node_modules/
 coverage/
 # Session artifacts written by the harness when a session runs in this directory
 dsh-session-session-*/
+
+# Private SSH and local workspace data
+.ssh/
+.dsh/
+dsh_ssh_hosts.json*
+known_hosts
+known_hosts.old
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+
+# Local archives
+*.zip
+*.tar.gz

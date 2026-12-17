@@ -1,6 +1,6 @@
 {
   "name": "dsh-ssh-toolkit",
-  "version": "1.4.11",
+  "version": "1.4.12",
   "description": "SSH remote workspaces for DeepSeek Harness. Run sessions on a remote machine over SSH.",
   "type": "module",
   "engines": {

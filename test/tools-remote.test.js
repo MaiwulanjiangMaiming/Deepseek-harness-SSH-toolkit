@@ -29,7 +29,7 @@ function makeMemorySftp(initial = {}) {
       if (!e) return cb({ code: 2, message: 'no such file' });
       return (rest.length >= 1 && rest[0] === 'utf8') ? cb(null, e.data.toString('utf8')) : cb(null, e.data);
     },
-    writeFile(p, data, cb) { files.set(p, { type: 'file', data: Buffer.from(data), size: Buffer.byteLength(data) }); cb(null); },
+    writeFile(p, data, options, cb) { files.set(p, { type: 'file', data: Buffer.from(data), size: Buffer.byteLength(data) }); cb(null); },
     rename(from, to, cb) { const e = files.get(from); if (!e) return cb({ code: 2, message: 'no such file' }); files.delete(from); files.set(to, e); cb(null); },
     unlink(p, cb) { files.delete(p); cb(null); },
     readdir(p, cb) { cb(null, []); },
@@ -272,4 +272,19 @@ test('remote read_image wrong extension → clear error', async () => {
     getTool(ctx, 'read_image').execute({ file_path: 'notes.txt' }, makeExec('h1', '/data/work')),
     (e) => /only accepts PNG/.test(e.message),
   );
+});
+
+test('read on a large log transfers a page, keeps blank lines and original line numbers', async () => {
+  const conn = {
+    fs: async () => ({ stat: async () => ({ type: 'file', size: 50 * 1024 * 1024 }) }),
+    exec: async cmd => {
+      assert.match(cmd, /awk -v s=50 -v e=51/);
+      return { code: 0, stdout: '\nhello\n', stderr: '80000\n' };
+    },
+  };
+  const ctx = makeCtx({ hosts: { h1: {} }, sshPool: { acquire: async () => conn, release() {} } });
+  apply(ctx);
+  const out = await getTool(ctx, 'read').execute({ file_path: 'x.log', offset: 50, limit: 2 }, makeExec('h1', '/project'));
+  assert.equal(out.totalLines, 80000);
+  assert.deepEqual(out.lines, [{ number: 50, text: '' }, { number: 51, text: 'hello' }]);
 });

@@ -297,7 +297,7 @@ export function apply(ctx, config = {}) {
     });
   });
   installPlaceholderCleanup(ctx);
-  installToolRoutingHook(ctx, { getHost: (id) => svc.getHost(id) });
+  installToolRoutingHook(ctx, { config, getHost: (id) => svc.getHost(id) });
   // Files sidebar + Terminal panel: serve placeholder-scoped paths over SSH.
   installUiBridge(ctx);
   ctx.logger.info('[dsh-ssh-toolkit] loaded: sshPool service (maxConnections=' + (config.maxConnections ?? 4) + ') + storage domain dsh_ssh_hosts + remote ssh/* + placeholder cleanup + agent/created tool routing');

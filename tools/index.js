@@ -152,7 +152,7 @@ function buildRoutedToolDefinitions(ctx, config = {}) {
   }
 
   return {
-  bash: createBashTool({ ctx, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
+  bash: createBashTool({ ctx, enableRemoteBash: config.enableRemoteBash ?? true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
 
   read: createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abortIfSignalled }),
 

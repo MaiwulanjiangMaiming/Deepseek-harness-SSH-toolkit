@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { remoteTarget, entryType, versionOf, pageOf, sshTerminalArgv, shellQuote, uniqueUploadName, remoteTextWindow, jumpChain, installTerminalLabels } from '../src/compat/ui-bridge.js';
+import { installUiBridge, remoteTarget, entryType, versionOf, pageOf, sshTerminalArgv, shellQuote, uniqueUploadName, remoteTextWindow, jumpChain, installTerminalLabels } from '../src/compat/ui-bridge.js';
 import { defaultIdentity, expandProxyCommand } from '../src/ssh/pool.js';
 import { promises as fsp } from 'node:fs';
 import { mapRemoteToLocal, encodeRemotePath } from '../src/workspace/router.js';
@@ -67,7 +67,7 @@ test('sshTerminalArgv carries port, key and the remote cwd command', () => {
   assert.deepEqual(argv.slice(argv.indexOf('-p'), argv.indexOf('-p') + 2), ['-p', '2222']);
   assert.deepEqual(argv.slice(argv.indexOf('-i'), argv.indexOf('-i') + 2), ['-i', '/keys/id']);
   assert.ok(argv.includes('dev@example.internal'));
-  assert.equal(argv.at(-1), "cd -- '/srv/app dir' && exec bash -l || exec sh -l");
+  assert.equal(argv.at(-1), "cd -- '/srv/app dir' || exit 1; if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi");
 });
 
 test('shellQuote escapes single quotes', () => {
@@ -112,14 +112,16 @@ test('defaultIdentity prefers ed25519, then ecdsa, then rsa', async () => {
   }
 });
 
-test('jumpChain is nearest-first and cycle-safe', () => {
+test('jumpChain orders hops from the client and rejects invalid routes', () => {
   const hosts = {
     a: { id: 'a', proxyJump: 'b' },
     b: { id: 'b', proxyJump: 'c' },
     c: { id: 'c', proxyJump: 'a' },
   };
-  assert.deepEqual(jumpChain((id) => hosts[id], hosts.a).map((h) => h.id), ['b', 'c']);
-  assert.deepEqual(jumpChain(() => undefined, hosts.a), []);
+  assert.throws(() => jumpChain(id => hosts[id], hosts.a), /cycle/);
+  delete hosts.c.proxyJump;
+  assert.deepEqual(jumpChain(id => hosts[id], hosts.a).map(h => h.id), ['c', 'b']);
+  assert.throws(() => jumpChain(() => undefined, hosts.a), /not configured/);
   assert.deepEqual(jumpChain((id) => hosts[id], { id: 'solo' }), []);
 });
 
@@ -168,4 +170,24 @@ test('installTerminalLabels forwards every spawn argument (DSH 0.2.2 signature)'
   assert.deepEqual(calls[0], [agent, owner, 'terminal-1', prepare, signal]);
   assert.equal(terminal.info.title, 'box');
   assert.equal(terminal.info.cwd, '/srv/app');
+});
+
+test('Files forwards the exact byte window for a file larger than the whole-file cap', async () => {
+  const service = { list() {}, stat() {}, read() {}, readBytes() {}, changes() {}, relativePath() {} };
+  const calls = [];
+  const fs = {
+    stat: async () => ({ type: 'file', size: 100 * 1024 * 1024 }),
+    readBytes: async (p, opts) => { calls.push([p, opts]); return Buffer.from('DATA'); },
+  };
+  const pool = { getHost: () => ({}), acquire: async () => ({ fs: async () => fs }), release() {} };
+  installUiBridge({ inject: ([key], setup) => {
+    if (key === 'workspaceFiles') setup({ workspaceFiles: service, sshPool: pool });
+  } });
+  const scope = { workspaceRoot: mapRemoteToLocal('h', '/project') };
+  const range = { offset: 1200, length: 4 };
+  const result = await service.readBytes(scope, 'sample.pdf', { range });
+  assert.equal(result.data.toString(), 'DATA');
+  assert.equal(result.eof, false);
+  assert.deepEqual(calls, [['/project/sample.pdf', range]]);
+  await assert.rejects(service.readBytes(scope, 'sample.pdf'), /too-large/);
 });

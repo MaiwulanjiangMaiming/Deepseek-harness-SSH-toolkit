@@ -510,18 +510,21 @@ test('trustHostKey appends the confirmed key to a temp known_hosts, idempotently
     const b64 = blob.toString('base64');
     const fp = sshKeyFingerprint(blob);
     const keyType = sshKeyTypeFromBlob(blob);
-    const first = await svc.trustHostKey('h1', b64, fp);
+    const offer = () => svc._offerTrust({ hostId: 'h1', host: 'tofu.example', port: 2222, fingerprint: fp, rawKeyBase64: b64 });
+    const { trustId } = offer();
+    const first = await svc.trustHostKey(trustId, b64, fp);
+    await assert.rejects(svc.trustHostKey(trustId, b64, fp), /expired/);
     assert.equal(first.ok, true);
     assert.equal(first.appended, true);
     assert.equal(first.keyType, 'ssh-ed25519');
     assert.ok(readFileSync(kh, 'utf8').includes(knownHostsLine('tofu.example', 2222, keyType, b64)));
     // Idempotent
-    const second = await svc.trustHostKey('h1', b64, fp);
+    const second = await svc.trustHostKey(offer().trustId, b64, fp);
     assert.equal(second.appended, false);
     // Fingerprint mismatch -> reject write
-    await assert.rejects(() => svc.trustHostKey('h1', b64, 'SHA256:WRONG'), /does not match/);
+    await assert.rejects(() => svc.trustHostKey(offer().trustId, b64, 'SHA256:WRONG'), /does not match/);
     // Host not configured -> reject
-    await assert.rejects(() => svc.trustHostKey('nope', b64, fp), /not configured/);
+    await assert.rejects(() => svc.trustHostKey('nope', b64, fp), /expired/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     ctx.dispose?.();
@@ -795,4 +798,18 @@ test('checkUpdate de-duplicates concurrent probes', async () => {
   assert.equal(calls, 1);
   assert.equal(a, b);
   ctx.dispose?.();
+});
+
+test('editing the SSH endpoint cannot forward a saved password to a different login', async () => {
+  const original = { id: 'h', name: 'example', host: 'old.invalid', user: 'u', port: 22,
+    auth: { type: 'password', password: 'local-only' } };
+  const table = makeHostsTable({ h: original });
+  const { svc } = makeService({ testConnection() { assert.fail('no dial expected'); } }, table);
+  svc.setStoredResolver(id => table.get(id));
+  const patch = { id: 'h', host: 'new.invalid', auth: { type: 'password' } };
+  await assert.rejects(svc.testConnection({ cfg: patch }), /Re-enter/);
+  await assert.rejects(svc.saveHost('h', patch, 0), /Re-enter/);
+  assert.equal(table.get('h').host, original.host);
+  await svc.saveHost('h', { ...patch, auth: { type: 'password', password: 'new-secret' } }, 0);
+  assert.equal(table.get('h').auth.password, 'new-secret');
 });

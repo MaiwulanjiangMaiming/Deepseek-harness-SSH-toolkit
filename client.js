@@ -57,7 +57,7 @@ window.__ModuleLoader__.load({
     var ZH = {
       "nav": "SSH 连接",
       "title": "SSH 连接",
-      "intro": "把另一台机器的目录作为工作区。添加主机后，即可在其中创建会话，命令、文件与搜索都会在该机器上执行。口令留空表示沿用已保存的值。",
+      "intro": "把另一台机器的目录作为工作区。添加主机后，即可在其中创建会话，命令、文件与搜索都会在该机器上执行。远端 Bash 在工作区可写模式下拥有 SSH 账号的全部权限。口令会明文保存在本机，推荐使用密钥。",
       "add": "添加主机",
       "edit": "编辑",
       "save": "保存",
@@ -140,7 +140,7 @@ window.__ModuleLoader__.load({
     var EN = {
       "nav": "SSH Connections",
       "title": "SSH Connections",
-      "intro": "Add machines to use a folder on them as a workspace. Once added, sessions run there — commands, files, and search all execute on that machine. Leave the password blank to keep the saved value.",
+      "intro": "Add machines to use a folder on them as a workspace. Once added, sessions run there — commands, files, and search all execute on that machine. Remote Bash has full SSH account permissions in workspace-write mode. Passwords are stored in plaintext on this machine. Prefer keys.",
       "add": "Add host",
       "edit": "Edit",
       "save": "Save",
@@ -388,7 +388,7 @@ window.__ModuleLoader__.load({
       return out.join('.');
     }
     function buildHostConfig(form, existingId, newPassword) {
-      var password = String(newPassword != null ? newPassword : '').trim();
+      var password = String(newPassword != null ? newPassword : '');
       var auth = form && form.authType === 'password'
         ? (password ? { type: 'password', password: password } : { type: 'password' })
         : { type: 'key' };
@@ -740,9 +740,10 @@ window.__ModuleLoader__.load({
           error: null,
         });
       }
-      function cancelForm() { set({ form: null, formData: {}, formErrors: {}, saving: false }); }
+      function cancelForm() { testingSeq++; set({ formTesting: false, trustHostKey: null, form: null, formData: {}, formErrors: {}, saving: false }); }
       function patchForm(patch) {
-        set({ formData: Object.assign({}, store.getSnapshot().formData, patch), formErrors: {}, formTestResult: null });
+        testingSeq++;
+        set({ formTesting: false, trustHostKey: null, formData: Object.assign({}, store.getSnapshot().formData, patch), formErrors: {}, formTestResult: null });
       }
       async function saveForm() {
         var snap = store.getSnapshot();
@@ -810,7 +811,7 @@ window.__ModuleLoader__.load({
             // dialog, then automatically retry the original "test connection".
             set({ testing: null });
             openHostKeyTrust({
-              hostId: id,
+              trustId: result.trustId,
               host: result.host,
               port: result.port,
               keyType: result.keyType,
@@ -851,7 +852,7 @@ window.__ModuleLoader__.load({
       }
       function openHostKeyTrust(info) {
         set({ trustHostKey: {
-          hostId: info.hostId,
+          trustId: info.trustId,
           host: info.host,
           port: info.port,
           keyType: info.keyType,
@@ -870,7 +871,7 @@ window.__ModuleLoader__.load({
         try {
           var ssh = getSsh();
           if (!ssh) { set({ trustHostKey: Object.assign({}, info, { trusting: false, error: remoteError() }) }); return; }
-          var response = await ssh.trustHostKey(info.hostId, info.rawKeyBase64, info.fingerprint);
+          var response = await ssh.trustHostKey(info.trustId, info.rawKeyBase64, info.fingerprint);
           if (!response || !response.ok) {
             var errMsg = response && response.error && response.error.message ? String(response.error.message) : 'trustHostKey failed';
             set({ trustHostKey: Object.assign({}, info, { trusting: false, error: errMsg }) });
@@ -906,7 +907,7 @@ window.__ModuleLoader__.load({
             // retry (testConnectionForm re-reads the form values on retry).
             set({ formTesting: false });
             openHostKeyTrust({
-              hostId: id + '',
+              trustId: result.trustId,
               host: result.host,
               port: result.port,
               keyType: result.keyType,
@@ -2046,7 +2047,7 @@ window.__ModuleLoader__.load({
 
       // TOFU trust state for directory browsing (local state; the dialog is rendered
       // inside this component's returned Fragment).
-      // trustInfo = { hostId, host, port, keyType, fingerprint, rawKeyBase64, retry, trusting, error }.
+      // trustInfo = { trustId, host, port, keyType, fingerprint, rawKeyBase64, retry, trusting, error }.
       var HKU_STAGE = 'host-key-unknown';
       var trustState = React.useState(null);
       var trustInfo = trustState[0];
@@ -2062,7 +2063,7 @@ window.__ModuleLoader__.load({
       }
       function openTrust(info) {
         setTrustInfo({
-          hostId: info.hostId, host: info.host, port: info.port, keyType: info.keyType,
+          trustId: info.trustId, host: info.host, port: info.port, keyType: info.keyType,
           fingerprint: info.fingerprint, rawKeyBase64: info.rawKeyBase64,
           retry: info.retry, trusting: false, error: null
         });
@@ -2071,7 +2072,7 @@ window.__ModuleLoader__.load({
       function trustAndRetry() {
         if (!trustInfo) return;
         setTrustInfo(Object.assign({}, trustInfo, { trusting: true, error: null }));
-        call('trustHostKey', trustInfo.hostId, trustInfo.rawKeyBase64, trustInfo.fingerprint).then(function (response) {
+        call('trustHostKey', trustInfo.trustId, trustInfo.rawKeyBase64, trustInfo.fingerprint).then(function (response) {
           if (!response || !response.ok) {
             setTrustInfo(Object.assign({}, trustInfo, { trusting: false, error: messageOfRemote(response, t('placeholderFailed')) }));
             return;
@@ -2213,7 +2214,7 @@ window.__ModuleLoader__.load({
           if (hki) {
             // TOFU: directory-browse connection hits unknown; show the trust dialog,
             // then automatically retry listing the directory.
-            openTrust({ hostId: host, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { listInto(host, path, history); } });
+            openTrust({ trustId: hki.trustId, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { listInto(host, path, history); } });
             return;
           }
           if (!response || !response.ok) {
@@ -2251,7 +2252,7 @@ window.__ModuleLoader__.load({
             // TOFU: directory-browse connection hits unknown; show the trust dialog,
             // then automatically retry resolveRemoteHome.
             setLoading(false);
-            openTrust({ hostId: host, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { startBrowse(host); } });
+            openTrust({ trustId: hki.trustId, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { startBrowse(host); } });
             return;
           }
           // The gateway wraps the host result as { ok: true, value: '/home/...' }; if
@@ -2333,7 +2334,7 @@ window.__ModuleLoader__.load({
           if (gen !== props.generationRef.current) return;
           var hki = hostKeyInfoOf(response);
           if (hki) {
-            openTrust({ hostId: host, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { probeRemoteDir(host, path, history, onMissing); } });
+            openTrust({ trustId: hki.trustId, host: hki.host, port: hki.port, keyType: hki.keyType, fingerprint: hki.fingerprint, rawKeyBase64: hki.rawKeyBase64, retry: function () { probeRemoteDir(host, path, history, onMissing); } });
             return;
           }
           if (!response || !response.ok) {

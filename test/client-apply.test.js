@@ -180,3 +180,26 @@ test('new workspace identities paint the remote marker before a slow presence pr
   await tick();
   assert.equal(rows[0].getAttribute('data-ssh-presence'), 'online');
 });
+
+test('draft connection confirms the host-provided ticket and retries without saving', async () => {
+  let fixture;
+  const window = { __ModuleLoader__: { load: mod => { fixture = mod; } } };
+  // Expose the controller in this in-memory bundle only.
+  new Function('window', code.replace('return { apply: apply, inject: inject };', 'return { createController };'))(window);
+  let attempts = 0;
+  const confirmations = [];
+  const controller = fixture.factory(requireStub).createController({}, () => ({
+    testConnection: async () => ({ ok: true, value: ++attempts === 1
+      ? { stage: 'host-key-unknown', host: 'draft.invalid', port: 2222, trustId: 'ticket', rawKeyBase64: 'abc', fingerprint: 'fp' }
+      : { ok: true, banner: 'ok' } }),
+    trustHostKey: async (...args) => { confirmations.push(args); return { ok: true }; },
+  }), () => 'unavailable');
+  controller.beginAdd();
+  controller.patchForm({ name: 'Draft', host: 'draft.invalid', user: 'user', port: '2222' });
+  await controller.testConnectionForm();
+  await controller.trustAndRetry();
+  await tick();
+  assert.deepEqual(confirmations, [['ticket', 'abc', 'fp']]);
+  assert.equal(attempts, 2);
+  assert.equal(controller.store.getSnapshot().formTestResult.ok, true);
+});
