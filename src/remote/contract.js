@@ -57,9 +57,11 @@ export const WORKSPACE_PRESENCE_ENDPOINT = REMOTE_NAMESPACE + '/' + WORKSPACE_PR
 // immediately, then workspacePresence fills in the reachability dot.
 export const WORKSPACE_IDENTITIES_METHOD = 'workspaceIdentities';
 export const WORKSPACE_IDENTITIES_ENDPOINT = REMOTE_NAMESPACE + '/' + WORKSPACE_IDENTITIES_METHOD;
-// Update check: the highest stable tag in the GitHub repo versus package.json.
+// Published releases only. The client can return a ticket, never an install spec.
 export const CHECK_UPDATE_METHOD = 'checkUpdate';
 export const CHECK_UPDATE_ENDPOINT = REMOTE_NAMESPACE + '/' + CHECK_UPDATE_METHOD;
+export const REFRESH_UPDATE_METHOD = 'refreshUpdate';
+export const INSTALL_UPDATE_METHOD = 'installUpdate';
 
 const SRC_JSON = { mode: 'src-json' };
 
@@ -161,7 +163,7 @@ function workspaceIdentitiesDescriptor(client) {
 }
 
 // checkUpdate(): the settings footer's version probe. No wire arguments;
-// the host owns the GitHub tags read and the 6h cache.
+// the host owns release discovery and the 6h cache.
 function checkUpdateDescriptor(client) {
   return descriptor(client, CHECK_UPDATE_METHOD, [], 'CheckUpdateResult');
 }
@@ -185,6 +187,8 @@ export const HOST_TYPERT_CONTRIBUTION = Object.freeze({
     Object.freeze(workspacePresenceDescriptor(false)),
     Object.freeze(workspaceIdentitiesDescriptor(false)),
     Object.freeze(checkUpdateDescriptor(false)),
+    Object.freeze(descriptor(false, REFRESH_UPDATE_METHOD, [], 'CheckUpdateResult')),
+    Object.freeze(descriptor(false, INSTALL_UPDATE_METHOD, ['ticket'], 'CheckUpdateResult')),
   ]),
   model: undefined,
 });
@@ -206,6 +210,8 @@ export const CLIENT_TYPERT_REMOTE = Object.freeze({
     Object.freeze(workspacePresenceDescriptor(true)),
     Object.freeze(workspaceIdentitiesDescriptor(true)),
     Object.freeze(checkUpdateDescriptor(true)),
+    Object.freeze(descriptor(true, REFRESH_UPDATE_METHOD, [], 'CheckUpdateResult')),
+    Object.freeze(descriptor(true, INSTALL_UPDATE_METHOD, ['ticket'], 'CheckUpdateResult')),
   ]),
 });
 

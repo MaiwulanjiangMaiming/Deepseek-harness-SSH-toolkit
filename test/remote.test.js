@@ -696,14 +696,15 @@ test('update helpers: stable semver only, highest tag wins', () => {
   assert.equal(latestVersionTag('nope'), null);
 });
 
-test('checkUpdate compares the highest tag with the package version and caches', async () => {
+test('checkUpdate compares the published release with the package version and caches', async () => {
   const ctx = new Context();
   const svc = new SshRemoteService(ctx, {});
   svc.version = '1.3.0';
   let calls = 0;
-  svc.fetchImpl = async () => {
+  svc.fetchImpl = async url => {
+    if (url.includes('/commits/')) return { ok: true, json: async () => ({ sha: 'a'.repeat(40) }) };
     calls += 1;
-    return { ok: true, status: 200, json: async () => [{ name: 'v1.4.0' }, { name: 'v1.2.0' }] };
+    return { ok: true, json: async () => ({ tag_name: 'v1.4.0', draft: false, prerelease: false }) };
   };
   const first = await svc.checkUpdate();
   assert.equal(first.current, '1.3.0');
@@ -787,7 +788,7 @@ test('checkUpdate de-duplicates concurrent probes', async () => {
   svc.fetchImpl = () => {
     calls += 1;
     return new Promise((resolve) => {
-      release = () => resolve({ ok: true, status: 200, json: async () => [{ name: 'v1.4.3' }] });
+      release = () => resolve({ ok: true, status: 200, json: async () => ({ tag_name: 'v1.4.3', draft: false, prerelease: false }) });
     });
   };
   const first = svc.checkUpdate(true);

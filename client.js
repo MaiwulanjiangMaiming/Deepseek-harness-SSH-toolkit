@@ -135,7 +135,28 @@ window.__ModuleLoader__.load({
       "trust.cancel": "取消",
       "trust.error": "保存失败",
       "upToDate": "已是最新版本",
-      "updateAvailable": "有新版本 v{version} · 查看",
+      "updateAvailable": "更新到 v{version}",
+      "update.check": "检查更新",
+      "update.checking": "正在检查…",
+      "update.release": "查看 GitHub 发布页",
+      "update.title": "更新 SSH 插件",
+      "update.noNotes": "此版本没有更新说明。",
+      "update.source": "来源",
+      "update.notice": "DSH 将安装此版本，保留 SSH 主机配置。请先保存工作并结束远端任务，更新可能中断连接。",
+      "update.confirm": "立即更新",
+      "update.installing": "正在校验并安装更新，请保持 DSH 运行…",
+      "update.restart": "已安装 v{version}，请完全退出并重启 DSH。",
+      "update.applied": "已更新到 v{version}。",
+      "update.unreachable": "无法获取更新，请检查网络后重试。",
+      "update.stale": "更新信息已变化或过期，请重新检查。",
+      "update.manual": "当前安装来源或 DSH 版本不支持自动更新。请在插件页手动安装。",
+      "update.invalid": "安装包与发布版本不符，已停止更新。",
+      "update.incompatible": "当前 DSH 不兼容，已保留原版本。",
+      "update.approval": "DSH 需要审批构建脚本，已保留原版本。请在插件管理中检查。",
+      "update.unchanged": "更新失败，已保留原版本。请重新检查后重试。",
+      "update.restored": "更新失败，已恢复原版本。请重启 DSH。",
+      "update.restoreFailed": "自动恢复失败，请在插件页重新安装原版本。",
+      "update.verify": "暂时无法确认状态。请重新检查，或在插件页确认已安装的版本。",
     };
     var EN = {
       "nav": "SSH Connections",
@@ -218,7 +239,28 @@ window.__ModuleLoader__.load({
       "trust.cancel": "Cancel",
       "trust.error": "Failed to save",
       "upToDate": "Up to date",
-      "updateAvailable": "Update available: v{version}",
+      "updateAvailable": "Update to v{version}",
+      "update.check": "Check for updates",
+      "update.checking": "Checking…",
+      "update.release": "View release on GitHub",
+      "update.title": "Update SSH Toolkit",
+      "update.noNotes": "No release notes provided.",
+      "update.source": "Source",
+      "update.notice": "DSH will install this version and keep your SSH settings. Save your work and finish remote jobs first. Connections may close.",
+      "update.confirm": "Update now",
+      "update.installing": "Verifying and installing. Keep DSH running…",
+      "update.restart": "Installed v{version}. Quit and reopen DSH to finish.",
+      "update.applied": "Updated to v{version}.",
+      "update.unreachable": "Could not reach GitHub. Check your connection and retry.",
+      "update.stale": "The release changed or the confirmation expired. Check again.",
+      "update.manual": "This source or DSH version needs a manual install from Plugins.",
+      "update.invalid": "Package details do not match the release. Update stopped.",
+      "update.incompatible": "Incompatible with this DSH version. The previous version was kept.",
+      "update.approval": "DSH requires build approval. Check Plugins. The previous version was kept.",
+      "update.unchanged": "Update failed. The previous version was kept. Check again to retry.",
+      "update.restored": "Update failed. Previous version restored. Restart DSH.",
+      "update.restoreFailed": "Recovery failed. Reinstall the previous version from Plugins.",
+      "update.verify": "Could not confirm the result. Check again or verify the version in Plugins.",
     };
     // directoryFlow occupant locale (new namespace workspace.ssh)
     var SSH_ZH = {
@@ -494,6 +536,8 @@ window.__ModuleLoader__.load({
         remoteDescriptor('workspacePresence', [], 'WorkspacePresenceResult'),
         remoteDescriptor('workspaceIdentities', [], 'WorkspaceIdentitiesResult'),
         remoteDescriptor('checkUpdate', [], 'CheckUpdateResult'),
+        remoteDescriptor('refreshUpdate', [], 'CheckUpdateResult'),
+        remoteDescriptor('installUpdate', ['ticket'], 'CheckUpdateResult'),
       ],
     };
 
@@ -1057,8 +1101,11 @@ window.__ModuleLoader__.load({
       ".dsh-trust-value{flex:1;min-width:0;color:var(--dsw-alias-label-primary,#e6e6e6);word-break:break-all}",
       ".dsh-trust-fp{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;line-height:20px;color:var(--dsw-alias-label-primary,#e6e6e6);word-break:break-all}",
       ".dsh-trust-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
-      ".tk-version{display:flex;align-items:center;gap:8px;margin-top:14px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l2,#36373b);font-size:11px;line-height:14px;color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
+      ".tk-version{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:14px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l2,#36373b);font-size:11px;line-height:14px;color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
       ".tk-version-link{padding:0;border:0;background:none;color:var(--dsw-alias-link,#4e9bff);font:inherit;cursor:pointer;text-decoration:underline}",
+      ".tk-update-notes{font-size:13px;line-height:1.55;max-height:38vh;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;padding:12px;border-radius:8px;background:var(--dsw-alias-bg-l2,rgba(127,127,127,.1))}",
+      ".tk-update-error{color:var(--dsw-alias-label-secondary,currentColor)}",
+      ".tk-version-link:disabled{opacity:.55;cursor:default}",
       ".tk-version-link:hover{color:var(--dsw-alias-link-hover,#6cb0ff)}",
       ".tk-version-ok{color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
       ".dsh-remote-dialog{width:min(520px,100%);box-sizing:border-box;overflow-x:hidden}",
@@ -1432,6 +1479,97 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function UpdateFooter(props) {
+      var t = props.t;
+      var state = React.useState(null), info = state[0], setInfo = state[1];
+      var dialog = React.useState(false), open = dialog[0], setOpen = dialog[1];
+      var pending = React.useState(false), checking = pending[0], setChecking = pending[1];
+      var generation = React.useRef(0);
+      var locked = React.useRef(false);
+      var status = info && info.status;
+      var installing = status === 'installing';
+      var done = status === 'applied' || status === 'restart';
+      function read(request, manual) {
+        var id = ++generation.current;
+        if (manual) setChecking(true);
+        Promise.resolve().then(function () { return request(); }).then(function (response) {
+          if (id !== generation.current) return;
+          var value = unwrapRemoteResponse(response);
+          if (!value || typeof value.current !== 'string') throw new Error('update response');
+          setInfo(value);
+        }).catch(function () {
+          if (id === generation.current) setInfo({ current: info && info.current, status: 'verify' });
+        }).finally(function () {
+          if (id === generation.current) {
+            locked.current = false;
+            setChecking(false);
+          }
+        });
+      }
+      React.useEffect(function () {
+        return function () { generation.current++; };
+      }, []);
+      React.useEffect(function () {
+        if (props.ready && !info && !locked.current) read(props.checkUpdate, false);
+      }, [props.ready]);
+      // Poll only while DSH is changing this profile. Remounting the page
+      // recovers the host's operation, without starting a second install.
+      React.useEffect(function () {
+        if (!installing) return;
+        var timer = setTimeout(function () { read(props.checkUpdate, false); }, 1400);
+        return function () { clearTimeout(timer); };
+      }, [info]);
+      function refresh() {
+        if (locked.current || installing) return;
+        locked.current = true;
+        read(props.refreshUpdate, true);
+      }
+      function confirm() {
+        if (locked.current || !info.ticket) return;
+        locked.current = true;
+        setOpen(false);
+        read(function () { return props.installUpdate(info.ticket); }, true);
+      }
+      function releaseLink() {
+        if (!info || !info.url) return null;
+        return React.createElement("button", { type: "button", className: "tk-version-link",
+          onClick: function () { window.open(info.url, "_blank", "noopener,noreferrer"); }
+        }, t("update.release"));
+      }
+
+      var label = status || (info && info.error);
+      var actionable = info && info.updateAvailable && info.ticket && !label && !checking;
+      var text = checking ? t('update.checking') : label ? t('update.' + label, { version: info.latest }) :
+        info && info.latest && !info.updateAvailable ? t('upToDate') : '';
+      return React.createElement(React.Fragment, null,
+        React.createElement("div", { className: "tk-version" },
+          React.createElement("span", null, "dsh-ssh-toolkit" + (info && info.current ? " v" + info.current : "")),
+          React.createElement("span", { role: 'status', className: label && !done && !installing ? 'tk-update-error' : 'tk-version-ok' }, text),
+          actionable ? React.createElement(Button, {
+            variant: 'primary', size: 'sm', onClick: function () { setOpen(true); }
+          }, t('updateAvailable', { version: info.latest })) : null,
+          !installing && !done && !open ? React.createElement('button', {
+            type: 'button', className: 'tk-version-link', disabled: checking || !props.ready, onClick: refresh
+          }, t('update.check')) : null,
+          label && !installing && !done ? releaseLink() : null
+        ),
+        open && actionable ? React.createElement(Modal, {
+          open: true, title: t('update.title'), closeLabel: t('cancel'),
+          className: 'dsh-trust-dialog', onClose: function () { setOpen(false); },
+          children: React.createElement('div', { className: 'dsh-trust' },
+            React.createElement('strong', null, 'dsh-ssh-toolkit   v' + info.current + ' → v' + info.latest),
+            React.createElement('div', { className: 'tk-update-notes' }, info.notes || t('update.noNotes')),
+            React.createElement('div', null, t('update.source'), ' ', releaseLink(), ' · ', info.sha.slice(0, 10)),
+            React.createElement('div', { className: 'dsh-trust-intro' }, t('update.notice')),
+            React.createElement('div', { className: 'dsh-trust-actions' },
+              React.createElement(Button, { variant: 'ghost', size: 'sm', onClick: function () { setOpen(false); } }, t('cancel')),
+              React.createElement(Button, { variant: 'primary', size: 'sm', onClick: confirm }, t('update.confirm'))
+            )
+          )
+        }) : null
+      );
+    }
+
     function SshHostsSection(props) {
       var state = props.useSshHosts(function (snap) { return snap; });
       var t = props.t;
@@ -1444,26 +1582,6 @@ window.__ModuleLoader__.load({
       var formOpen = !!state.form;
 
       React.useEffect(function () { props.load(); }, []);
-
-      // Footer version probe: the host reads the repo's tags (cached 6h) and tells
-      // us whether a newer release exists. Failure keeps the footer silent.
-      var updateState = React.useState(null);
-      var update = updateState[0];
-      var setUpdate = updateState[1];
-      // Retry when the remote becomes ready: the first mount may run before the
-      // child-fiber inject lands, and a silent rejection would leave the footer
-      // without a version for the whole session.
-      React.useEffect(function () {
-        if (update !== null) return;
-        if (state.status === 'error' || state.status === 'unavailable') return;
-        var alive = true;
-        Promise.resolve().then(function () { return props.checkUpdate(); }).then(function (response) {
-          if (!alive) return;
-          var value = unwrapRemoteResponse(response);
-          if (value && typeof value === 'object' && typeof value.current === 'string') setUpdate(value);
-        }, function () { /* not ready yet; a status change retries */ });
-        return function () { alive = false; };
-      }, [state.status, update]);
 
       var hosts = sortedHosts(state.hosts);
       var detected = state.detected || [];
@@ -1643,22 +1761,10 @@ window.__ModuleLoader__.load({
         )
       }) : null;
 
-      var versionFooter = React.createElement("div", { className: "tk-version" },
-        React.createElement("span", null, "dsh-ssh-toolkit" + (update && update.current ? " v" + update.current : "")),
-        update && update.updateAvailable
-          ? React.createElement("button", {
-              type: "button",
-              className: "tk-version-link",
-              onClick: function () {
-                var url = update && typeof update.url === "string" ? update.url : "";
-                if (!url) return;
-                try { window.open(url, "_blank", "noopener,noreferrer"); } catch (e) {}
-              }
-            }, t("updateAvailable", { version: update.latest }))
-          : update && !update.error && update.latest
-            ? React.createElement("span", { className: "tk-version-ok" }, t("upToDate"))
-            : null
-      );
+      var versionFooter = React.createElement(UpdateFooter, {
+        t: t, ready: state.status === 'ready',
+        checkUpdate: props.checkUpdate, refreshUpdate: props.refreshUpdate, installUpdate: props.installUpdate
+      });
 
       return React.createElement(React.Fragment, null,
         React.createElement("div", { className: "tk-page" },
@@ -3519,14 +3625,9 @@ window.__ModuleLoader__.load({
       var injected = function () {
         return {
           hooks: { sshHosts: controller.store },
-          // Settings footer: version probe. Same mount guard as remoteCall (defined
-          // below, so it cannot be reused here); a not-yet-mounted $mount rejects and
-          // the footer simply stays hidden.
-          checkUpdate: function () {
-            var ssh = getSsh();
-            if (!ssh || typeof ssh.checkUpdate !== 'function') return Promise.reject(new Error(remoteError()));
-            return ssh.checkUpdate();
-          },
+          checkUpdate: remoteCall('checkUpdate'),
+          refreshUpdate: remoteCall('refreshUpdate'),
+          installUpdate: remoteCall('installUpdate'),
           load: controller.load,
           beginAdd: controller.beginAdd,
           beginEdit: controller.beginEdit,
@@ -3588,7 +3689,7 @@ window.__ModuleLoader__.load({
       // client.js:1560-1573), the same seams the stock browse picker uses
       // (dsh-client-ui-directory-picker-browse/lib/client.js:1023-1031).
       // Older builds exposed these on ctx.workspaces; 0.2.1-rc.5 does not.
-      var remoteCall = function (name) {
+      function remoteCall(name) {
         return function () {
           var args = Array.prototype.slice.call(arguments);
           var ssh = getSsh();
@@ -3597,7 +3698,7 @@ window.__ModuleLoader__.load({
           }
           return ssh[name].apply(ssh, args);
         };
-      };
+      }
       var injectedFlow = function () {
         return {
           listHosts: remoteCall('listHosts'),

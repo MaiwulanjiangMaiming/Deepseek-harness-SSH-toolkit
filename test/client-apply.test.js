@@ -203,3 +203,72 @@ test('draft connection confirms the host-provided ticket and retries without sav
   assert.equal(attempts, 2);
   assert.equal(controller.store.getSnapshot().formTestResult.ok, true);
 });
+
+// Exercise the real settings slot and its injected RPC methods. Keep just the
+// hook slots needed to render the footer between button clicks.
+test('SSH settings expose a release preview, cancel, one confirmation and restart feedback', async t => {
+  const calls = [];
+  const review = { current: '1.4.13', latest: '1.4.14', tag: 'v1.4.14', url: 'https://github.com/',
+    notes: '<em>Release notes</em>', sha: 'b'.repeat(40), ticket: 'review-id', updateAvailable: true };
+  const { ctx } = makeCtx({
+    listHosts: async () => ({ ok: true, value: { hosts: {} } }),
+    scanSshConfig: async () => ({ ok: true, value: { hosts: [] } }),
+    checkUpdate: async (...args) => { calls.push(['check', ...args]); return { ok: true, value: review }; },
+    refreshUpdate: async () => { calls.push(['refresh']); return { ok: true, value: review }; },
+    installUpdate: async (...args) => {
+      calls.push(['install', ...args]);
+      return { ok: true, value: { ...review, status: 'restart', ticket: null } };
+    },
+  });
+  let slot;
+  ctx.slots.register = (options, render) => {
+    if (options.name === 'settings.section') slot = { options, render };
+    return () => {};
+  };
+  const mod = loaded.factory(requireStub);
+  mod.apply(ctx);
+  t.mock.method(reactStub, 'useState', initial => [initial, () => {}]);
+  const section = slot.render({ ...slot.options.inject(), useSshHosts: () => ({ hosts: {}, status: 'ready' }), t: key => key });
+  const footer = section.children[0].children.find(el => el?.type?.name === 'UpdateFooter');
+  assert.ok(footer);
+  const states = [];
+  let i;
+  t.mock.method(reactStub, 'useState', initial => {
+    const n = i++;
+    if (!(n in states)) states[n] = initial;
+    return [states[n], value => { states[n] = value; }];
+  });
+  t.mock.method(reactStub, 'useRef', initial => states[i++] ??= { current: initial });
+  t.mock.method(reactStub, 'useEffect', effect => { effect(); });
+  function render() {
+    i = 0;
+    const all = [];
+    function collect(el) {
+      if (!el || typeof el !== 'object') return;
+      all.push(el);
+      collect(el.props?.children);
+      el.children?.forEach(collect);
+    }
+    collect(footer.type(footer.props));
+    return key => all.find(el => el.children?.includes(key));
+  }
+  render();
+  await tick();
+  render()('update.check').props.onClick();
+  await tick();
+  render()('updateAvailable').props.onClick();
+  const modal = render();
+  assert.equal(modal(review.notes).type, 'div');
+  assert.equal(modal(review.notes).props.dangerouslySetInnerHTML, undefined);
+  modal('cancel').props.onClick();
+  assert.equal(render()('update.confirm'), undefined);
+  assert.deepEqual(calls, [['check'], ['refresh']]);
+  render()('updateAvailable').props.onClick();
+  const confirm = render()('update.confirm').props.onClick;
+  confirm();
+  confirm();
+  await tick();
+  assert.deepEqual(calls, [['check'], ['refresh'], ['install', 'review-id']]);
+  assert.equal(render()('update.restart').props.role, 'status');
+  assert.equal(render()('updateAvailable'), undefined);
+});

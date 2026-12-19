@@ -35,9 +35,9 @@ test('endpoint identity is stable and shared', () => {
   assert.equal(WORKSPACE_PRESENCE_ENDPOINT, 'ssh/workspacePresence');
   assert.equal(WORKSPACE_IDENTITIES_ENDPOINT, 'ssh/workspaceIdentities');
   assert.equal(CHECK_UPDATE_ENDPOINT, 'ssh/checkUpdate');
-  assert.equal(HOST_TYPERT_CONTRIBUTION.invocations.length, 13);
-  assert.equal(CLIENT_TYPERT_REMOTE.descriptors.length, 13);
-  for (let i = 0; i < 13; i++) {
+  assert.equal(HOST_TYPERT_CONTRIBUTION.invocations.length, 15);
+  assert.equal(CLIENT_TYPERT_REMOTE.descriptors.length, 15);
+  for (let i = 0; i < HOST_TYPERT_CONTRIBUTION.invocations.length; i++) {
     const host = HOST_TYPERT_CONTRIBUTION.invocations[i];
     const client = CLIENT_TYPERT_REMOTE.descriptors[i];
     assert.equal(host.namespace + '/' + host.method, client.namespace + '/' + client.method);
@@ -78,6 +78,8 @@ test('CRUD wire args: listHosts has none; saveHost/deleteHost carry id (+patch) 
   assertWires(WORKSPACE_IDENTITIES_ENDPOINT, []);
   // checkUpdate takes no wire arguments; the host owns the GitHub read and cache.
   assertWires(CHECK_UPDATE_ENDPOINT, []);
+  assertWires('ssh/refreshUpdate', []);
+  assertWires('ssh/installUpdate', ['ticket']);
 });
 
 test('host descriptors use src-json codecs (no bundle validation)', () => {
