@@ -36,7 +36,7 @@ host. DSH itself stays on your laptop.
 ## Quick start
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
@@ -89,7 +89,7 @@ run on the remote host. Deleting the workspace cleans up the local placeholder.
 ### From GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 ### From a checkout
@@ -110,15 +110,25 @@ dsh plugin --profile desktop remove dsh-ssh-toolkit
 
 ### Updating
 
-DSH only offers its own Update button to official plugins, so updates here are
-manual: install the new version, then restart. Settings → SSH shows the
-installed version and turns its footer into "Update available: vX.Y.Z" when the
-repository has a newer tag (checked at most once every 6 hours).
+Starting with **1.4.13**, open **Settings → SSH Connections** and click
+**Check for updates** at the bottom. Choose **Update to v…** to review the
+release notes, source and commit. Save your work, finish remote jobs and
+choose **Update now**. Quit and reopen DSH if prompted.
 
-Install a specific version using its GitHub tag.
+Opening the page checks GitHub's latest stable release with a six-hour cache.
+A manual check refreshes it. Only installs from this repository pinned to a
+release tag or full commit are eligible. DSH handles installation and
+compatibility checks. Your SSH settings are preserved. A failed update checks
+the installed version and attempts recovery when needed. If recovery fails,
+reinstall the previous version from Plugins.
+
+**Upgrading from 1.4.12 or earlier** requires one manual install. In
+**Plugins → Add plugin**, enter
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13`, or use
+the following command. This also works without a plugin management service.
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 If the profile refuses to replace an installed copy, remove it first and add the
@@ -155,7 +165,7 @@ src/workspace/        router.js (placeholder paths), placeholder.js
 src/jobs.js           remote background jobs
 src/policy.js         sandbox fence
 src/compat/           UI bridge: remote Files sidebar + terminal
-test/                 372 tests (node:test)
+test/                 386 tests (node:test)
 ```
 
 Everything is in one small package: host entry, client bundle, tests and docs.

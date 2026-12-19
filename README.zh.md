@@ -29,7 +29,7 @@
 ## 快速开始
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 完全退出并重新打开 DSH。然后打开 **设置 → SSH 连接**，导入配置或添加主机，测试连接，
@@ -75,7 +75,7 @@ dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SS
 ### 从 GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 ### 从本地 checkout
@@ -96,14 +96,20 @@ dsh plugin --profile desktop remove dsh-ssh-toolkit
 
 ### 更新
 
-DSH 只给官方插件提供自己的 Update 按钮，所以这里的更新是手动的：装新版本，再完全重启。
-设置 → SSH 底部会显示当前版本；仓库出现更新的 tag 时会变成「有新版本 vX.Y.Z」
-（最多 6 小时检查一次）。
+从 **1.4.13** 起，打开 **设置 → SSH 连接**，在页底点击 **检查更新**。
+有新版时，点击 **更新到 v…**，查看发布说明、来源和提交号。保存工作并结束远端任务后，
+点击 **立即更新**。如果提示重启，请完全退出并重新打开 DSH。
 
-用 GitHub 标签安装指定版本。
+打开设置页时会自动检查 GitHub 最新正式版，结果缓存 6 小时。手动检查会刷新缓存。
+插件只更新从本仓库的版本标签或完整提交号安装的副本。DSH 插件管理器负责安装和兼容性检查，
+不改 SSH 主机配置。安装失败时会核对原版本，必要时尝试恢复。若自动恢复失败，请在插件页重装原版本。
+
+**从 1.4.12 或更旧版本升级**需要手动安装一次。在 DSH 的「插件 → 添加插件」中输入
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13`，或运行下面的命令。
+没有插件管理服务的环境也可以用此方式。
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.12
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
 ```
 
 如果 profile 拒绝覆盖已安装的版本，先移除再加新的。
@@ -138,7 +144,7 @@ src/workspace/        router.js（占位路径）、placeholder.js
 src/jobs.js           远端后台任务
 src/policy.js         sandbox 围栏
 src/compat/           UI 桥接：右栏 Files / 终端
-test/                 372 项测试（node:test）
+test/                 386 项测试（node:test）
 ```
 
 整个项目就是一个小包：host 入口、client bundle、测试和文档都在里面，没有 monorepo 要翻。
