@@ -139,6 +139,8 @@ window.__ModuleLoader__.load({
       "update.check": "检查更新",
       "update.checking": "正在检查…",
       "update.release": "查看 GitHub 发布页",
+      "feedback.open": "问题反馈",
+      "feedback.hint": "在 GitHub 公开提交问题或建议。请勿填写密码、私钥或内网地址。",
       "update.title": "更新 SSH 插件",
       "update.noNotes": "此版本没有更新说明。",
       "update.source": "来源",
@@ -243,6 +245,8 @@ window.__ModuleLoader__.load({
       "update.check": "Check for updates",
       "update.checking": "Checking…",
       "update.release": "View release on GitHub",
+      "feedback.open": "Send feedback",
+      "feedback.hint": "Open a public GitHub issue to report a bug or suggest an improvement. Omit passwords, private keys and internal addresses.",
       "update.title": "Update SSH Toolkit",
       "update.noNotes": "No release notes provided.",
       "update.source": "Source",
@@ -1551,7 +1555,12 @@ window.__ModuleLoader__.load({
           !installing && !done && !open ? React.createElement('button', {
             type: 'button', className: 'tk-version-link', disabled: checking || !props.ready, onClick: refresh
           }, t('update.check')) : null,
-          label && !installing && !done ? releaseLink() : null
+          label && !installing && !done ? releaseLink() : null,
+          React.createElement('a', {
+            className: 'tk-version-link',
+            href: 'https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues/new',
+            target: '_blank', rel: 'noopener noreferrer', title: t('feedback.hint')
+          }, t('feedback.open'), React.createElement('span', { 'aria-hidden': true }, ' ↗'))
         ),
         open && actionable ? React.createElement(Modal, {
           open: true, title: t('update.title'), closeLabel: t('cancel'),

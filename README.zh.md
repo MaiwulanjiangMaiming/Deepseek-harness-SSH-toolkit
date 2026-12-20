@@ -29,7 +29,7 @@
 ## 快速开始
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 完全退出并重新打开 DSH。然后打开 **设置 → SSH 连接**，导入配置或添加主机，测试连接，
@@ -75,7 +75,7 @@ dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SS
 ### 从 GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 ### 从本地 checkout
@@ -105,11 +105,11 @@ dsh plugin --profile desktop remove dsh-ssh-toolkit
 不改 SSH 主机配置。安装失败时会核对原版本，必要时尝试恢复。若自动恢复失败，请在插件页重装原版本。
 
 **从 1.4.12 或更旧版本升级**需要手动安装一次。在 DSH 的「插件 → 添加插件」中输入
-`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13`，或运行下面的命令。
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14`，或运行下面的命令。
 没有插件管理服务的环境也可以用此方式。
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 如果 profile 拒绝覆盖已安装的版本，先移除再加新的。
@@ -144,7 +144,7 @@ src/workspace/        router.js（占位路径）、placeholder.js
 src/jobs.js           远端后台任务
 src/policy.js         sandbox 围栏
 src/compat/           UI 桥接：右栏 Files / 终端
-test/                 386 项测试（node:test）
+test/                 387 项测试（node:test）
 ```
 
 整个项目就是一个小包：host 入口、client bundle、测试和文档都在里面，没有 monorepo 要翻。
@@ -205,9 +205,11 @@ pnpm selfcheck     # 校验 client bundle 与 Typert 描述符
 
 ## 贡献
 
-欢迎提问题、报 bug、提想法和 PR，直接开
-[issue](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues)
-或提交 PR。报 bug 时附上 DSH 版本、插件版本（设置 → SSH 底部）和远端系统，会省很多来回。
+点击 **设置 → SSH 连接** 页底的 **问题反馈 ↗**，即可在 GitHub
+[新建 Issue](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues/new)
+报告问题或提出建议。链接不会自动附带配置或日志。也欢迎提交 PR。
+
+报告问题时请注明 DSH 版本、插件版本和远端系统。Issue 公开可见，请先从文字和截图中移除密码、私钥及内网地址。
 
 ## License
 
