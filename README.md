@@ -36,7 +36,7 @@ host. DSH itself stays on your laptop.
 ## Quick start
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
@@ -89,7 +89,7 @@ run on the remote host. Deleting the workspace cleans up the local placeholder.
 ### From GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 ### From a checkout
@@ -124,11 +124,11 @@ reinstall the previous version from Plugins.
 
 **Upgrading from 1.4.12 or earlier** requires one manual install. In
 **Plugins → Add plugin**, enter
-`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13`, or use
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14`, or use
 the following command. This also works without a plugin management service.
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.13
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
 ```
 
 If the profile refuses to replace an installed copy, remove it first and add the
@@ -165,7 +165,7 @@ src/workspace/        router.js (placeholder paths), placeholder.js
 src/jobs.js           remote background jobs
 src/policy.js         sandbox fence
 src/compat/           UI bridge: remote Files sidebar + terminal
-test/                 386 tests (node:test)
+test/                 387 tests (node:test)
 ```
 
 Everything is in one small package: host entry, client bundle, tests and docs.
@@ -244,10 +244,13 @@ contract in `src/remote/contract.js`; `pnpm selfcheck` fails if the two drift.
 
 ## Contributing
 
-Questions, bug reports, ideas and pull requests are welcome: open an
-[issue](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues)
-or send a PR. If you are reporting a bug, the DSH version, plugin version
-(Settings → SSH footer) and remote OS help a lot.
+Choose **Send feedback ↗** at the bottom of **Settings → SSH Connections** to
+[open a GitHub issue](https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues/new)
+for a bug or a suggestion. The link includes no settings or logs. Pull requests are welcome too.
+
+For bug reports, include the DSH version, plugin version and remote OS. Issues
+are public. Remove passwords, private keys and internal addresses from text and
+screenshots before posting.
 
 ## License
 

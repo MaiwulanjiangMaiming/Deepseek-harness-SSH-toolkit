@@ -206,20 +206,7 @@ test('draft connection confirms the host-provided ticket and retries without sav
 
 // Exercise the real settings slot and its injected RPC methods. Keep just the
 // hook slots needed to render the footer between button clicks.
-test('SSH settings expose a release preview, cancel, one confirmation and restart feedback', async t => {
-  const calls = [];
-  const review = { current: '1.4.13', latest: '1.4.14', tag: 'v1.4.14', url: 'https://github.com/',
-    notes: '<em>Release notes</em>', sha: 'b'.repeat(40), ticket: 'review-id', updateAvailable: true };
-  const { ctx } = makeCtx({
-    listHosts: async () => ({ ok: true, value: { hosts: {} } }),
-    scanSshConfig: async () => ({ ok: true, value: { hosts: [] } }),
-    checkUpdate: async (...args) => { calls.push(['check', ...args]); return { ok: true, value: review }; },
-    refreshUpdate: async () => { calls.push(['refresh']); return { ok: true, value: review }; },
-    installUpdate: async (...args) => {
-      calls.push(['install', ...args]);
-      return { ok: true, value: { ...review, status: 'restart', ticket: null } };
-    },
-  });
+function mountFooter(t, ctx) {
   let slot;
   ctx.slots.register = (options, render) => {
     if (options.name === 'settings.section') slot = { options, render };
@@ -252,10 +239,51 @@ test('SSH settings expose a release preview, cancel, one confirmation and restar
     collect(footer.type(footer.props));
     return key => all.find(el => el.children?.includes(key));
   }
+  return render;
+}
+
+test('feedback links directly to a blank public issue before and after an up-to-date check', async t => {
+  const { ctx } = makeCtx({
+    checkUpdate: async () => ({ ok: true, value: {
+      current: '1.4.14', latest: '1.4.14', updateAvailable: false, url: 'https://example.invalid/'
+    } }),
+  });
+  const render = mountFooter(t, ctx);
+  function assertFeedback(find) {
+    const link = find('feedback.open');
+    assert.equal(link.type, 'a');
+    assert.equal(link.props.href, 'https://github.com/MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit/issues/new');
+    assert.equal(link.props.rel, 'noopener noreferrer');
+    assert.equal(link.props.target, '_blank');
+    assert.equal(link.props.title, 'feedback.hint');
+  }
+  assertFeedback(render());
+  await tick();
+  const find = render();
+  assert.ok(find('upToDate'));
+  assertFeedback(find);
+});
+
+test('SSH settings expose a release preview, cancel, one confirmation and restart feedback', async t => {
+  const calls = [];
+  const review = { current: '1.4.13', latest: '1.4.14', tag: 'v1.4.14', url: 'https://github.com/',
+    notes: '<em>Release notes</em>', sha: 'b'.repeat(40), ticket: 'review-id', updateAvailable: true };
+  const { ctx } = makeCtx({
+    listHosts: async () => ({ ok: true, value: { hosts: {} } }),
+    scanSshConfig: async () => ({ ok: true, value: { hosts: [] } }),
+    checkUpdate: async (...args) => { calls.push(['check', ...args]); return { ok: true, value: review }; },
+    refreshUpdate: async () => { calls.push(['refresh']); return { ok: true, value: review }; },
+    installUpdate: async (...args) => {
+      calls.push(['install', ...args]);
+      return { ok: true, value: { ...review, status: 'restart', ticket: null } };
+    },
+  });
+  const render = mountFooter(t, ctx);
   render();
   await tick();
   render()('update.check').props.onClick();
   await tick();
+  assert.ok(render()('feedback.open'));
   render()('updateAvailable').props.onClick();
   const modal = render();
   assert.equal(modal(review.notes).type, 'div');
@@ -271,4 +299,5 @@ test('SSH settings expose a release preview, cancel, one confirmation and restar
   assert.deepEqual(calls, [['check'], ['refresh'], ['install', 'review-id']]);
   assert.equal(render()('update.restart').props.role, 'status');
   assert.equal(render()('updateAvailable'), undefined);
+  assert.ok(render()('feedback.open'));
 });
