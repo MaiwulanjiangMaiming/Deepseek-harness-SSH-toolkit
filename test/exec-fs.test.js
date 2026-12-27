@@ -229,3 +229,22 @@ test('ExecFs.writeFileAtomic: empty content produces an empty file', async () =>
   await fs.writeFileAtomic('/d/empty', Buffer.alloc(0));
   assert.equal((await fs.readBytes('/d/empty')).length, 0);
 });
+
+test('temporary channel exhaustion falls back briefly and retries SFTP without replacing the transport', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  let calls = 0;
+  conn.client = { sftp(cb) {
+    if (++calls === 1) cb(new Error('channel limit'));
+    else cb(null, {});
+  } };
+  conn._ready = Promise.resolve(conn);
+  assert.equal((await conn.fs()).kind, 'exec');
+  assert.ok(Number.isFinite(conn._sftpRetryAt));
+  assert.equal((await conn.fs()).kind, 'exec');
+  assert.equal(calls, 1);
+  conn._sftpRetryAt = 0;
+  const adapters = await Promise.all([conn.fs(), conn.fs()]);
+  assert.ok(adapters.every(adapter => adapter instanceof SftpWrapper));
+  assert.equal(calls, 2);
+  await conn.dispose();
+});

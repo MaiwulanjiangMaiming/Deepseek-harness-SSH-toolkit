@@ -279,10 +279,12 @@ test('local delegation mode: escalation rejected by user -> error and no write',
   assert.equal(sftp._files.has('/etc/foo'), false);
 });
 
-test('local delegation mode: non-strictly-wider escalation (danger-full-access -> workspace-write) -> denied', async () => {
+test('local delegation mode: non-strictly-wider escalation (danger-full-access -> workspace-write) -> denied', async t => {
   const sftp = makeMemorySftp({});
   const { pool } = makePool({ sftp });
-  const ctx = makeSandboxCtx({ sshPool: pool, mode: 'danger-full-access', approval: makeApproval('allowed-once') });
+  const acquire = t.mock.method(pool, 'acquire');
+  const approval = makeApproval('allowed-once');
+  const ctx = makeSandboxCtx({ sshPool: pool, mode: 'danger-full-access', approval });
   apply(ctx);
   await assert.rejects(
     getTool(ctx, 'write').execute(
@@ -291,6 +293,8 @@ test('local delegation mode: non-strictly-wider escalation (danger-full-access -
     ),
     (e) => /not strictly wider/.test(e.message),
   );
+  assert.equal(approval._calls.length, 0);
+  assert.equal(acquire.mock.callCount(), 0);
   assert.equal(sftp._files.has('/etc/foo'), false);
 });
 

@@ -814,3 +814,76 @@ test('editing the SSH endpoint cannot forward a saved password to a different lo
   await svc.saveHost('h', { ...patch, auth: { type: 'password', password: 'new-secret' } }, 0);
   assert.equal(table.get('h').auth.password, 'new-secret');
 });
+
+test('a workspace snapshot reads each distinct host once and rechecks renamed hosts next time', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.dispose?.());
+  const svc = new SshRemoteService(ctx, {});
+  svc.env = { DSH_SSH_REMOTE_ROOT: '/fixture' };
+  let name = 'first';
+  let lookups = 0;
+  svc.setStoredResolver(id => { lookups++; return id === 'gone' ? undefined : { id, name }; });
+  const entities = Array.from({ length: 100 }, (_, i) => ({
+    id: 'w' + i, path: '/fixture/' + (i % 2 ? 'gone' : 'h') + '/' + encodeRemotePath('/project'),
+    title: 'project', setTitle: () => assert.fail('no migration needed'),
+  }));
+  svc.resolveWorkspaceRegistry = () => ({ list: () => entities });
+  assert.equal(svc.workspaceIdentities().states.length, 50);
+  assert.equal(lookups, 2);
+  name = 'changed';
+  assert.ok(svc.workspaceIdentities().states.every(row => row.hostName === name));
+  assert.equal(lookups, 4);
+});
+
+test('sidebar limits concurrent dials across callers and treats active SSH sessions as online', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.dispose?.());
+  let running = 0, max = 0, dials = 0;
+  const svc = new SshRemoteService(ctx, {
+    hasLiveConnection(id) { return id === 'live'; },
+    async testConnection() {
+      max = Math.max(max, ++running);
+      dials++;
+      await new Promise(resolve => setImmediate(resolve));
+      running--;
+      return { ok: true };
+    },
+  });
+  svc.setStoredResolver(id => ({ id, host: 'fixture.invalid', user: 'test' }));
+  svc.presenceCache.set('live', { at: Date.now(), status: 'offline' });
+  assert.equal(await svc.probeHostPresence('live'), 'online');
+  const jobs = Array.from({ length: 40 }, (_, i) => svc.probeHostPresence('h' + (i % 20)));
+  assert.ok((await Promise.all(jobs)).every(v => v === 'online'));
+  assert.equal(dials, 20);
+  assert.equal(max, 4);
+  assert.equal(svc.probeQueue.length, 0);
+  assert.equal(svc.probesRunning, 0);
+});
+
+
+test('a slow host never blocks known sidebar results or starts duplicate probes', async t => {
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  let slow, timeout;
+  const calls = [];
+  const svc = new SshRemoteService(ctx, {
+    async testConnection(cfg) {
+      calls.push(cfg.id);
+      if (cfg.id === 'slow') await new Promise(r => { slow = r; });
+      return { ok: true };
+    },
+  });
+  svc.collectWorkspaceStates = () => [{ hostId: 'fast' }, { hostId: 'slow' }];
+  svc.setStoredResolver(id => ({ id, host: 'fixture.invalid', user: 'test' }));
+  t.mock.method(globalThis, 'setTimeout', fn => { timeout = fn; });
+  const first = svc.workspacePresence();
+  await new Promise(r => setImmediate(r));
+  timeout();
+  assert.deepEqual(await first, {
+    states: [{ hostId: 'fast', status: 'online' }, { hostId: 'slow', status: 'checking' }], pending: true,
+  });
+  const retry = svc.workspacePresence();
+  slow();
+  assert.deepEqual(await retry, { states: [{ hostId: 'fast', status: 'online' }, { hostId: 'slow', status: 'online' }] });
+  assert.deepEqual(calls.sort(), ['fast', 'slow']);
+});

@@ -36,7 +36,7 @@ host. DSH itself stays on your laptop.
 ## Quick start
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 Fully quit and reopen DSH. Then open **Settings → SSH Connections**, import your
@@ -74,13 +74,13 @@ New hosts show a fingerprint on first connection; after that the plugin checks
 The Files sidebar browses the remote tree over SFTP. The Terminal opens a
 remote shell with `ssh -tt`, following the same jump chain. Files you attach in
 a remote workspace are written into that folder, and `run_in_background` jobs
-run on the remote host. Deleting the workspace cleans up the local placeholder.
+run on the remote host. Deleting the workspace cleans up its local placeholder if it is empty.
 
 ## Requirements
 
-- DSH 0.2.1-rc.4 through 0.2.x (rc.5 tested, rc.4 audited)
+- DSH 0.2.1-rc.4 or newer on the 0.2 line, 0.3.0-rc.5 or newer on the 0.3 line, or 0.4.0-rc.1 or newer on the 0.4 line
 - Node.js 22 or newer
-- A remote Linux or macOS host with `sshd`; nothing to install on the other side
+- A remote Linux or macOS host with `sshd`. File name search in the Files panel on DSH 0.3 and 0.4 also requires `rg` on the SSH host.
 - Key auth (path or ssh-agent) or a password
 - `ProxyJump` or `ProxyCommand` if the host sits behind a jump box
 
@@ -89,7 +89,7 @@ run on the remote host. Deleting the workspace cleans up the local placeholder.
 ### From GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 ### From a checkout
@@ -122,13 +122,14 @@ compatibility checks. Your SSH settings are preserved. A failed update checks
 the installed version and attempts recovery when needed. If recovery fails,
 reinstall the previous version from Plugins.
 
-**Upgrading from 1.4.12 or earlier** requires one manual install. In
+**Upgrading from 1.4.12 or earlier**, or from a version DSH has blocked,
+requires one manual install. In
 **Plugins → Add plugin**, enter
-`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14`, or use
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0`, or use
 the following command. This also works without a plugin management service.
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 If the profile refuses to replace an installed copy, remove it first and add the

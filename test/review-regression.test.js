@@ -1,12 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
-import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { executable, withOpenSftp } from './openssh-fixture.mjs';
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
 import { SshConn, SshPool, SftpWrapper, parseKnownHosts, verifyHostKey, buildRemoteCommand } from '../src/ssh/pool.js';
 import { SshRemoteService } from '../src/remote/service.js';
 import { Context } from '@deepseek-ai/cordis';
@@ -15,7 +13,6 @@ import { registerRoutedTools } from '../tools/index.js';
 import { jumpChain, sshTerminalArgv, writeRemoteUpload } from '../src/compat/ui-bridge.js';
 import { parseSshConfig } from '../src/hosts/config-scan.js';
 
-const requireFromProject = createRequire(import.meta.url);
 const host = { id: 'a', host: 'a.invalid', user: 'demo', port: 22, name: 'A', auth: { type: 'key' } };
 
 test('SFTP 无法提交新版本时，应保留原文件', async () => {
@@ -36,29 +33,10 @@ test('SFTP 无法提交新版本时，应保留原文件', async () => {
   assert.equal(files.get(target), 'original');
 });
 
-// 将项目安装的 ssh2 1.17 的 SFTP 协议层接到本机 OpenSSH 子进程。
-// 仅使用临时文件，不打开 SSH 监听端口，不依赖密钥和登录账号。
-const executable = ['/usr/libexec/sftp-server', '/usr/lib/openssh/sftp-server',
-  '/usr/libexec/openssh/sftp-server'].find(p => existsSync(p));
 test('OpenSSH 覆盖保存应保留 0755 和 0600 权限', {
   skip: executable ? false : '本机缺少 OpenSSH sftp-server', timeout: 12000,
 }, async () => {
-  const { SFTP } = requireFromProject('ssh2/lib/protocol/SFTP.js');
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-review-'));
-  const proc = spawn(executable, ['-u', '022'], { cwd: dir, timeout: 8000 });
-  const closed = once(proc, 'close');
-  try {
-    const sftp = new SFTP({ _protocol: {
-      _remoteIdentRaw: 'SSH-2.0-OpenSSH_9.9',
-      channelData: (_, buf) => proc.stdin.write(buf),
-      channelClose: () => proc.stdin.end(),
-    } }, { type: 'session', incoming: {}, outgoing: { id: 0, state: 'open', window: 1 << 26, packetSize: 32768 } });
-    proc.stdout.on('data', chunk => sftp.push(chunk));
-    proc.stderr.resume();
-    const ready = once(sftp, 'ready');
-    sftp._init();
-    await Promise.race([ready, closed.then(() => { throw new Error('sftp-server 提前退出'); })]);
-    const fs = new SftpWrapper({ hostId: 'test' }, sftp);
+  await withOpenSftp(async ({ fs, dir }) => {
     const modes = [];
     for (const mode of [0o755, 0o600]) {
       const p = join(dir, 'file-' + mode);
@@ -69,11 +47,28 @@ test('OpenSSH 覆盖保存应保留 0755 和 0600 权限', {
       modes.push(((await stat(p)).mode & 0o777).toString(8));
     }
     assert.deepEqual(modes, ['755', '600']);
-  } finally {
-    proc.stdin.end();
-    await closed.catch(() => {});
-    await rm(dir, { recursive: true, force: true });
-  }
+  });
+});
+
+test('OpenSSH handles streamed binary writes, no-replace races, empty files and positional reads', {
+  skip: executable ? false : 'no system sftp-server', timeout: 12000,
+}, async () => {
+  await withOpenSftp(async ({ fs, dir }) => {
+    const p = join(dir, 'binary');
+    const bytes = Buffer.alloc(3 * 1024 * 1024 + 11);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+    await fs.writeFileAtomic(p, (async function* () {
+      yield bytes.subarray(0, 17);
+      yield bytes.subarray(17);
+    })(), { exclusive: true });
+    await assert.rejects(fs.writeFileAtomic(p, Buffer.from('other'), { exclusive: true }), { code: 'EEXIST' });
+    assert.equal(Buffer.compare(await readFile(p), bytes), 0);
+    assert.equal(Buffer.compare(await fs.readBytes(p, { sizeHint: bytes.length, length: bytes.length + 1 }), bytes), 0);
+    assert.equal(Buffer.compare(await fs.readBytes(p, { offset: 13, length: 999_999 }), bytes.subarray(13, 1_000_012)), 0);
+    await fs.writeFileAtomic(p, Buffer.alloc(0));
+    assert.equal((await fs.readBytes(p)).length, 0);
+    assert.deepEqual((await fs.listDir(dir)).map(e => e.name), ['binary']);
+  });
 });
 
 function fakePool(t) {

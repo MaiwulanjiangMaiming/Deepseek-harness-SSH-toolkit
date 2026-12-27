@@ -224,16 +224,28 @@ export function buildRemoteGlobCommand(root, pattern) {
   return 'if ' + probe + '; then ' + printfBranch + '; else ' + plainBranch + '; fi';
 }
 
-export function parseGlobOutput(text) {
-  const entries = [];
-  for (const line of String(text).split('\n')) {
-    if (line.length === 0) continue;
-    const tab = line.indexOf('\t');
-    if (tab === -1) { entries.push({ mtime: null, path: line }); continue; }
-    const mtime = Number(line.slice(0, tab));
-    entries.push({ mtime: Number.isFinite(mtime) ? mtime : null, path: line.slice(tab + 1) });
+// Walk large exec results once. Do not retain both split and parsed arrays.
+function* nonEmptyLines(text) {
+  const input = String(text);
+  for (let start = 0; start < input.length;) {
+    const end = input.indexOf('\n', start);
+    if (end < 0) { yield input.slice(start); break; }
+    if (end > start) yield input.slice(start, end);
+    start = end + 1;
   }
-  return entries;
+}
+
+export function* iterateGlobOutput(text) {
+  for (const line of nonEmptyLines(text)) {
+    const tab = line.indexOf('\t');
+    if (tab === -1) { yield { mtime: null, path: line }; continue; }
+    const mtime = Number(line.slice(0, tab));
+    yield { mtime: Number.isFinite(mtime) ? mtime : null, path: line.slice(tab + 1) };
+  }
+}
+
+export function parseGlobOutput(text) {
+  return [...iterateGlobOutput(text)];
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -278,15 +290,16 @@ export function buildRemoteGrepCommand(root, pattern, include) {
 
 // Output line 'path:line:content' (grep -H -n). Paths containing ':' are split on the
 // first ':digit:' (best-effort, documented).
-export function parseGrepOutput(text) {
-  const matches = [];
-  for (const line of String(text).split('\n')) {
-    if (line.length === 0) continue;
+export function* iterateGrepOutput(text) {
+  for (const line of nonEmptyLines(text)) {
     const m = /^(.+?):(\d+):([\s\S]*)$/.exec(line);
     if (!m) continue;
-    matches.push({ path: m[1], lineNumber: Number(m[2]), line: m[3] });
+    yield { path: m[1], lineNumber: Number(m[2]), line: m[3] };
   }
-  return matches;
+}
+
+export function parseGrepOutput(text) {
+  return [...iterateGrepOutput(text)];
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -304,8 +317,8 @@ export function toWorkdirRelative(p, workdir) {
 // retain/render/present (mirrors the official shape: text and meta share the same retained, for consistency)
 // ═══════════════════════════════════════════════════════════════════════════
 export function previewLine(line, maxBytes) {
-  const buf = Buffer.from(line, 'utf8');
-  if (buf.length <= maxBytes) return line;
+  if (line.length * 3 <= maxBytes || Buffer.byteLength(line, 'utf8') <= maxBytes) return line;
+  const buf = Buffer.from(line.slice(0, maxBytes + 1), 'utf8');
   let end = maxBytes;
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1; // keep UTF-8 boundary
   return buf.subarray(0, end).toString('utf8') + ' (line truncated)';
@@ -383,14 +396,32 @@ function metaBytes(meta) { return Buffer.byteLength(JSON.stringify(meta), 'utf8'
 
 export function capMetaBytes(meta, maxMetaBytes) {
   if (metaBytes(meta) <= maxMetaBytes) return meta;
-  if (meta.shape === 'matches') {
-    const files = [...meta.files];
-    while (files.length > 1 && metaBytes({ ...meta, files, truncated: true }) > maxMetaBytes) files.pop();
-    return { ...meta, files, truncated: true };
+  const field = meta.shape === 'matches' ? 'files' : 'paths';
+  const items = [];
+  const result = { ...meta, [field]: items, truncated: true };
+  let remaining = maxMetaBytes - metaBytes(result);
+  for (const item of meta[field]) {
+    const comma = items.length ? 1 : 0;
+    const n = metaBytes(item) + comma;
+    if (n <= remaining) {
+      items.push(item);
+      remaining -= n;
+      continue;
+    }
+    // A single file may exceed the budget: keep the prefix that fits.
+    if (field === 'files') {
+      const file = { ...item, matches: [] };
+      remaining -= metaBytes(file) + comma;
+      for (const match of item.matches) {
+        remaining -= metaBytes(match) + (file.matches.length ? 1 : 0);
+        if (remaining < 0) break;
+        file.matches.push(match);
+      }
+      if (file.matches.length) items.push(file);
+    }
+    break;
   }
-  const paths = [...meta.paths];
-  while (paths.length > 1 && metaBytes({ ...meta, paths, truncated: true }) > maxMetaBytes) paths.pop();
-  return { ...meta, paths, truncated: true };
+  return result;
 }
 
 export function grepSearchMeta(retained, maxMetaBytes) {

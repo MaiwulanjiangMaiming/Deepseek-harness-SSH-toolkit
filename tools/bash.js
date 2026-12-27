@@ -5,6 +5,7 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { parseExitStatus } from '@deepseek-ai/dsh-shell';
 import { escalationHintMarker, sandboxDenialMarker } from '@deepseek-ai/dsh-sandbox';
+import { toolCwd } from '../src/workspace/current.js';
 import { routeByCwd, resolveRemotePath } from '../src/workspace/router.js';
 import { SshError } from '../src/ssh/pool.js';
 import { createRemoteBashJobHooks, defaultRemoteJobDir } from '../src/jobs.js';
@@ -121,21 +122,28 @@ export async function startRemoteBackground(ctx, exec, args, route, acquireRemot
     const pool = c.get('sshPool');
     if (!pool || typeof pool.acquire !== 'function') throw new Error('sshPool service unavailable');
     // fallback simple acquire without getHostConfig host resolution (for standalone calls)
-    const conn = await pool.acquire({ id: hostId });
+    const conn = await pool.acquire({ id: hostId }, { signal: exec?.signal });
     return { pool, conn };
   });
-  const { pool, conn } = await acquire(ctx, route.hostId);
+  const { pool, conn } = await acquire(ctx, route.hostId, exec?.signal);
   let handedOff = false;
   try {
     abortIfSignalled?.(exec);
+    // 0.4 resolves an owner session ID to its live agent. Earlier registries
+    // receive the agent object itself and read output synchronously.
+    const sessionOwner = typeof jobs.resolveOwner === 'function';
+    if (sessionOwner && exec.agent && !exec.agent.id) throw new Error('Missing DSH job owner session ID');
     const jobId = jobs.start({
       kind: 'bash',
       label: args.command,
-      ...exec.agent ? { owner: exec.agent } : {},
-      run: () => {
+      ...exec.agent ? { owner: sessionOwner ? exec.agent.id : exec.agent } : {},
+      ...(sessionOwner && args.description ? { description: args.description } : {}),
+      ...(sessionOwner && exec.callId && exec.rootCallId ? { toolCall: { callId: exec.callId, rootCallId: exec.rootCallId } } : {}),
+      run: (handle) => {
         const hooks = createRemoteBashJobHooks({
           conn, cmd: args.command, cwd: route.remoteCwd, hostId: route.hostId,
           jobDir: defaultRemoteJobDir(route.hostId),
+          onOutput: typeof handle?.append === 'function' ? text => handle.append(text) : undefined,
         });
         handedOff = true;
         const release = () => pool.release(conn);
@@ -150,7 +158,7 @@ export async function startRemoteBackground(ctx, exec, args, route, acquireRemot
 }
 
 // ── bash tool factory ──────────────────────────────────────────────────
-export function createBashTool({ ctx, enableRemoteBash = true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }) {
+export function createBashTool({ ctx, includeCwd, enableRemoteBash = true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }) {
   return defineTool({
     name: 'bash',
     description: bashDescription(backgroundEnabled, bashEscalationModes),
@@ -184,29 +192,31 @@ export function createBashTool({ ctx, enableRemoteBash = true, backgroundEnabled
     },
     async execute(args, exec) {
       validateBashArgs(args);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('bash', args, exec);
       abortIfSignalled(exec);
       const mode = await resolveRemoteEffectiveMode(ctx, exec, args, 'bash', bashEscalationModes, 'command');
       const timeoutMs = args.timeoutMs ?? REMOTE_EXEC_DEFAULT_TIMEOUT;
       if (!enableRemoteBash) throw new Error('Remote Bash is disabled in SSH Toolkit settings');
-      if (mode !== 'workspace-write' && mode !== 'danger-full-access') {
-        return { kind: 'foreground', exitCode: null, signal: null, timedOut: false, aborted: false, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, sandbox: { mode: mode || 'unknown', denied: true } };
-      }
       if (args.workdir) route.remoteCwd = resolveRemotePath(args.workdir, route.remoteCwd, cwd);
+      const directory = includeCwd ? { cwd: route.remoteCwd } : {};
+      if (mode !== 'workspace-write' && mode !== 'danger-full-access') {
+        return { kind: 'foreground', ...directory, exitCode: null, signal: null, timedOut: false, aborted: false, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false }, sandbox: { mode: mode || 'unknown', denied: true } };
+      }
       if (args.run_in_background === true) {
         if (!backgroundEnabled) throw new Error("run_in_background is disabled for this deployment (enableRunInBackground: false)");
-        return startRemoteBackground(ctx, exec, args, route, acquireRemote, abortIfSignalled);
+        const result = await startRemoteBackground(ctx, exec, args, route, acquireRemote, abortIfSignalled);
+        return { ...result, ...directory };
       }
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
         abortIfSignalled(exec);
         const r = await conn.exec(args.command, {
           cwd: route.remoteCwd, timeoutMs, signal: exec.signal, maxStdoutBytes: 1024 * 1024, keepTail: true,
         });
         return {
-          kind: 'foreground',
+          kind: 'foreground', ...directory,
           exitCode: r.code === -1 ? null : r.code,
           signal: r.signal ?? null,
           timedOut: false, aborted: false, timeoutMs,
@@ -217,7 +227,7 @@ export function createBashTool({ ctx, enableRemoteBash = true, backgroundEnabled
         if (err?.name === 'AbortError') throw err;
         if (err instanceof SshError && ['exec-timeout', 'exec-aborted'].includes(err.stage)) {
           const aborted = err.stage === 'exec-aborted';
-          return { kind: 'foreground', exitCode: null, signal: null, timedOut: !aborted, aborted, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
+          return { kind: 'foreground', ...directory, exitCode: null, signal: null, timedOut: !aborted, aborted, timeoutMs, stdout: { text: '', truncated: false }, stderr: { text: '', truncated: false } };
         }
         throw new Error(toolErrorText(err, route.hostId, 'command: ' + args.command));
       } finally {

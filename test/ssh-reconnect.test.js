@@ -21,7 +21,8 @@ function makeFakeClient() {
       return this;
     },
     emit(ev, ...args) {
-      for (const fn of [...(handlers.get(ev) || [])]) fn(...args);
+      // EventEmitter invokes listeners with the emitting socket as receiver.
+      for (const fn of [...(handlers.get(ev) || [])]) fn.apply(this, args);
     },
     end() {},
     exec(cmd, cb) { cb(null, fakeStream()); },

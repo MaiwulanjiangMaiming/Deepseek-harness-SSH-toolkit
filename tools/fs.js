@@ -3,8 +3,9 @@
 // Plain JS/ESM, no build step.
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { FsError } from '@deepseek-ai/dsh-fs';
-import { structuredPatch } from 'diff';
+import { createRequire } from 'node:module';
 import { basename, extname } from 'node:path';
+import { toolCwd } from '../src/workspace/current.js';
 import { routeByCwd, resolveRemotePath } from '../src/workspace/router.js';
 import { remoteTextWindow } from '../src/compat/ui-bridge.js';
 import { mutationDenialMode, sandboxDenialError } from '../src/policy.js';
@@ -33,7 +34,7 @@ export function buildFsCaps(config = {}) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// read window (verbatim from dsh-tool-fs/lib/index.js buildWindow/formatReadOutput)
+// read window (same line and byte limits as dsh-tool-fs)
 // ═══════════════════════════════════════════════════════════════════════════
 function truncateLine(line, maxLineLength) {
   return line.length > maxLineLength ? `${line.substring(0, maxLineLength)}... (line truncated to ${maxLineLength} chars)` : line;
@@ -70,8 +71,14 @@ async function buildWindow(chunks, request, displayPath) {
   for await (const chunk of chunks) {
     let startPos = 0; let newlinePos;
     while ((newlinePos = chunk.indexOf("\n", startPos)) !== -1) {
-      appendToLineBuffer(chunk.slice(startPos, newlinePos));
-      flushLine();
+      if (acc.truncatedByBytes || acc.totalLines + 1 < request.offset || acc.lines.length >= request.limit) {
+        // Count the rest without allocating one string for every discarded line.
+        acc.totalLines++;
+        lineBuffer = "";
+      } else {
+        appendToLineBuffer(chunk.slice(startPos, newlinePos));
+        flushLine();
+      }
       startPos = newlinePos + 1;
     }
     appendToLineBuffer(chunk.slice(startPos));
@@ -152,8 +159,39 @@ function formatEditOutput(displayPath, replaceAll) {
     ? `The file ${displayPath} has been updated. All occurrences were successfully replaced.`
     : `The file ${displayPath} has been updated successfully.`;
 }
+// Trim only complete, identical lines, retaining three lines of context.
+// The view contains text, not absolute line coordinates.
+const require = createRequire(import.meta.url);
+const DIFF_INPUT_LIMIT = 128 * 1024;
+function changedRegion(a, b) {
+  const block = 16384;
+  const max = Math.min(a.length, b.length);
+  let prefix = 0;
+  while (prefix + block <= max && a.startsWith(b.slice(prefix, prefix + block), prefix)) prefix += block;
+  let suffix = 0;
+  while (prefix + suffix + block <= max &&
+         a.endsWith(b.slice(b.length - suffix - block, b.length - suffix), a.length - suffix)) suffix += block;
+  let start = prefix;
+  let end = a.length - suffix;
+  for (let i = 0; i < 4 && start > 0; i++) start = a.lastIndexOf('\n', start - 1);
+  for (let i = 0; i < 4 && end < a.length; i++) {
+    const nl = a.indexOf('\n', end);
+    end = nl < 0 ? a.length : nl + 1;
+  }
+  start = start <= 0 ? 0 : start + 1;
+  return [a.slice(start, end), b.slice(start, b.length - (a.length - end))];
+}
+
 function computeHunkDiffs(path, before, after) {
-  const patch = structuredPatch("", "", before, after, void 0, void 0, { context: 3 });
+  if (before === after) return [];
+  if (before.length + after.length > DIFF_INPUT_LIMIT) [before, after] = changedRegion(before, after);
+  // Highly dissimilar files can spend seconds in a quadratic synchronous
+  // diff. Fall back to one exact contiguous replacement, never a partial edit.
+  const patch = before.length + after.length <= DIFF_INPUT_LIMIT
+    ? require('diff').structuredPatch("", "", before, after, undefined, undefined,
+      { context: 3, maxEditLength: 512, timeout: 20 })
+    : undefined;
+  if (!patch) return [{ path, oldText: before || null, newText: after }];
   const diffs = [];
   for (const hunk of patch.hunks) {
     const oldLines = []; const newLines = [];
@@ -241,12 +279,12 @@ function assertRemoteWritable(mode, resolvedRemotePath, remoteCwd) {
   const denied = mutationDenialMode(mode, resolvedRemotePath, remoteCwd);
   if (denied !== null) throw sandboxDenialError(denied, 'operation');
 }
-async function readRemoteText(fs, remotePath, maxBytes, info) {
+async function readRemoteText(fs, remotePath, maxBytes, info, signal) {
   const st = info ?? await fs.stat(remotePath);
   if (st === undefined) throw new FsError(`cannot read "${remotePath}": not found`, 'FS_NOT_FOUND');
   if (st.type !== 'file') throw new FsError(`cannot read "${remotePath}": not a regular file`, 'FS_NOT_REGULAR_FILE');
   if (st.size !== undefined && st.size > maxBytes) throw new FsError(`cannot read "${remotePath}": file too large (${st.size} bytes > ${maxBytes} limit)`, 'FS_TOO_LARGE');
-  const bytes = await fs.readBytes(remotePath, { length: maxBytes + 1 });
+  const bytes = await fs.readBytes(remotePath, { length: maxBytes + 1, sizeHint: st.size, signal });
   if (bytes.length > maxBytes) throw new FsError(`cannot read "${remotePath}": file too large (> ${maxBytes} bytes)`, 'FS_TOO_LARGE');
   if (bytes.includes(0)) throw new FsError(`cannot read "${remotePath}": not a UTF-8 text file (contains NUL bytes)`, 'FS_NOT_TEXT');
   return { text: bytes.toString('utf8') };
@@ -283,11 +321,11 @@ export function createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abor
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const input = parseReadArgs(args, fsCaps.limit);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('read', args, exec);
       abortIfSignalled(exec);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
         const fs = await conn.fs();
         const remotePath = resolveRemotePath(input.filePath, route.remoteCwd, cwd);
@@ -297,7 +335,7 @@ export function createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abor
           // the complete file before applying a replacement.
           const cap = Math.max(fsCaps.maxBytes, 2 * 1024 * 1024);
           const page = await remoteTextWindow(conn, remotePath, input.offset, input.limit, cap,
-            { includeTotal: true, signal: exec.signal });
+            { includeTotal: true, sizeHint: info.size, signal: exec.signal });
           if (page) {
             const acc = { lines: [], totalLines: input.offset - 1, outputBytes: 0, truncatedByBytes: false };
             const request = { ...input, maxLineLength: fsCaps.maxLineLength, maxBytes: fsCaps.maxBytes };
@@ -307,7 +345,7 @@ export function createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abor
             return { path: remotePath, offset: input.offset, lines: acc.lines, totalLines: page.total };
           }
         }
-        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes, info);
+        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes, info, exec.signal);
         const window = await buildWindow([text], { offset: input.offset, limit: input.limit, maxLineLength: fsCaps.maxLineLength, maxBytes: fsCaps.maxBytes }, remotePath);
         return { path: remotePath, offset: input.offset, lines: window.lines, totalLines: window.totalLines };
       } catch (err) {
@@ -357,18 +395,18 @@ export function createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal,
         after: { type: 'string', required: true },
       } },
       render: (_args, value) => [{ type: 'text', text: formatWriteOutput(value.path, value) }],
-      presentationMeta: (args, value) => ({ diffs: value.before === null ? [] : computeHunkDiffs(args.file_path, value.before, value.after).map(({ path, oldText, newText }) => ({ path, oldText, newText })) }),
+      presentationMeta: (args, value) => ({ diffs: value.before === null ? [] : computeHunkDiffs(args.file_path, value.before, value.after) }),
     },
     async execute(args, exec) {
       const input = parseWriteArgs(args);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('write', args, exec);
       abortIfSignalled(exec);
       const mode = await resolveRemoteEffectiveMode(ctx, exec, args, 'write', fsEscalationModes, 'operation');
       const remotePath = resolveRemotePath(input.filePath, route.remoteCwd, cwd);
       assertRemoteWritable(mode, remotePath, route.remoteCwd);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
         const fs = await conn.fs();
         const st = await fs.stat(remotePath);
@@ -376,10 +414,10 @@ export function createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal,
         const existed = st !== undefined;
         let before = null;
         if (existed && (st.size === undefined || st.size <= fsCaps.remoteMaxFileBytes)) {
-          const bytes = await fs.readBytes(remotePath, { length: fsCaps.remoteMaxFileBytes + 1 });
+          const bytes = await fs.readBytes(remotePath, { length: fsCaps.remoteMaxFileBytes + 1, sizeHint: st.size, signal: exec.signal });
           if (bytes.length <= fsCaps.remoteMaxFileBytes && !bytes.includes(0)) before = normalizeLineEndings(bytes.toString('utf8'));
         }
-        await fs.writeFileAtomic(remotePath, Buffer.from(input.content, 'utf8'));
+        await fs.writeFileAtomic(remotePath, Buffer.from(input.content, 'utf8'), { signal: exec.signal });
         return { path: remotePath, operation: existed ? 'update' : 'create', before, after: normalizeLineEndings(input.content) };
       } catch (err) {
         if (err instanceof FsError) throw err;
@@ -421,24 +459,24 @@ export function createEditTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, 
         after: { type: 'string', required: true },
       } },
       render: (args, value) => [{ type: 'text', text: formatEditOutput(value.path, args.replace_all ?? false) }],
-      presentationMeta: (args, value) => ({ diffs: computeHunkDiffs(args.file_path, value.before, value.after).map(({ path, oldText, newText }) => ({ path, oldText, newText })) }),
+      presentationMeta: (args, value) => ({ diffs: computeHunkDiffs(args.file_path, value.before, value.after) }),
     },
     async execute(args, exec) {
       const input = parseEditArgs(args);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('edit', args, exec);
       abortIfSignalled(exec);
       const mode = await resolveRemoteEffectiveMode(ctx, exec, args, 'edit', fsEscalationModes, 'operation');
       const remotePath = resolveRemotePath(input.filePath, route.remoteCwd, cwd);
       assertRemoteWritable(mode, remotePath, route.remoteCwd);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
         const fs = await conn.fs();
-        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes);
+        const { text } = await readRemoteText(fs, remotePath, fsCaps.remoteMaxFileBytes, undefined, exec.signal);
         const lineEndings = text.includes('\r\n') ? 'CRLF' : 'LF';
         const after = restoreLineEndings(applyLiteralEdit(text, input.oldString, input.newString, input.replaceAll, remotePath), lineEndings);
-        await fs.writeFileAtomic(remotePath, Buffer.from(after, 'utf8'));
+        await fs.writeFileAtomic(remotePath, Buffer.from(after, 'utf8'), { signal: exec.signal });
         return { path: remotePath, before: normalizeLineEndings(text), after: normalizeLineEndings(after) };
       } catch (err) {
         if (err instanceof FsError) throw err;
@@ -484,7 +522,7 @@ export function createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIf
       if (args.file_path.trim().length === 0) throw new Error('file_path must be a non-empty string');
       const mediaType = imageMediaTypeForPath(args.file_path);
       if (mediaType === void 0) throw new Error(`cannot read "${args.file_path}": read_image only accepts PNG/JPEG/WebP/GIF paths`);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('read_image', args, exec);
       abortIfSignalled(exec);
@@ -492,7 +530,7 @@ export function createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIf
       if (attachments === void 0) throw new Error(`cannot read "${args.file_path}" as an image: no attachment service is mounted`);
       if (!attachments.imageLimits.mediaTypes.includes(mediaType)) throw new Error(`cannot read "${args.file_path}": ${mediaType} images are not accepted by this deployment`);
       const byteCap = Math.min(attachments.imageLimits.maxImageBytes, attachments.imageLimits.maxMessageImageBytes);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
         const fs = await conn.fs();
         const remotePath = resolveRemotePath(args.file_path, route.remoteCwd, cwd);
@@ -500,7 +538,7 @@ export function createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIf
         if (st === undefined) throw new FsError(`cannot read "${remotePath}": not found`, 'FS_NOT_FOUND');
         if (st.type !== 'file') throw new FsError(`cannot read "${remotePath}": not a regular file`, 'FS_NOT_REGULAR_FILE');
         if (st.size !== undefined && st.size > byteCap) throw new FsError(`cannot read "${remotePath}": image too large (${st.size} bytes > ${byteCap} limit)`, 'FS_TOO_LARGE');
-        const data = await fs.readBytes(remotePath, { length: byteCap + 1 });
+        const data = await fs.readBytes(remotePath, { length: byteCap + 1, sizeHint: st.size, signal: exec.signal });
         if (data.length > byteCap) throw new FsError(`cannot read "${remotePath}": image too large (> ${byteCap} bytes)`, 'FS_TOO_LARGE');
         const ref = await attachments.saveImage({ data, mediaType, name: basename(remotePath) });
         return { path: remotePath, image: { attachmentId: ref.attachmentId, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height, ...ref.name === void 0 ? {} : { name: ref.name } } };

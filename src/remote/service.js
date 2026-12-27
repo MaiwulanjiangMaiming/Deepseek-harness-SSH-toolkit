@@ -19,11 +19,13 @@ import { readFileSync } from 'node:fs';
 import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol';
 import { SshError, HOST_KEY_UNKNOWN_STAGE, sshKeyFingerprint, sshKeyTypeFromBlob, appendKnownHost, defaultKnownHostsPath } from '../ssh/pool.js';
 import { createPlaceholderDir, hostDisplayName, placeholderDisplayName, placeholderWorkspaceTitle } from '../workspace/placeholder.js';
-import { encodeRemotePath, mapLocalToRemote } from '../workspace/router.js';
+import { encodeRemotePath, mapLocalUnderRoot, remoteRoot } from '../workspace/router.js';
 import { HOST_TYPERT_CONTRIBUTION, REMOTE_SERVICE, assertContributionShape } from './contract.js';
 import { mergeTestConfig, mergeHostPatch, validateHostConfig, formatHostErrors, redactHosts, hostsSecretsList } from '../hosts/model.js';
 import { readHostsDoc } from '../hosts/domain.js';
 import { scanSshConfig as scanLocalSshConfig } from '../hosts/config-scan.js';
+import { sharedFileQueries, sortedDirectory } from '../ssh/file-queries.js';
+import { workspacePath } from '../workspace/current.js';
 
 // A saved password belongs to one SSH login. Renaming a host is harmless,
 // but testing or saving a different login must not silently send it the old secret.
@@ -98,15 +100,20 @@ const PLUGIN_VERSION = (() => {
 
 // Reachability cache for the sidebar dots. The client polls every 20s (and only
 // while the sidebar is actually visible); this window is deliberately several
-// polls long, so a visible sidebar dials each host at most about twice a minute
-// and an offline host is never redialed while its last result is fresh.
+// polls long. Bound background dials separately from user-initiated operations.
 const PRESENCE_TTL_MS = 90_000;
+const MAX_PRESENCE_PROBES = 4;
+const PRESENCE_RESPONSE_MS = 800;
 
 export class SshRemoteService extends Service {
   constructor(ctx, sshPool) {
     super(ctx, REMOTE_SERVICE);
     this.typertRemote = bindTypertRemote(this, REMOTE_SERVICE);
     this.sshPool = sshPool;
+    this.queryFile = sharedFileQueries(entries => sortedDirectory(entries, (a, b) => {
+      const directoriesFirst = Number(b.type === 'dir') - Number(a.type === 'dir');
+      return directoriesFirst || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    }));
     this.resolveStored = () => undefined;
     this.pendingTrust = new Map(); // opaque ticket -> observed endpoint and key, never a password
     this.hostsTable = null; // opened dsh-ssh-hosts `hosts` table — set inside ctx.inject
@@ -119,7 +126,9 @@ export class SshRemoteService extends Service {
     // de-duplicated so overlapping polls never open parallel connections.
     this.presenceCache = new Map(); // hostId → { at, status }
     this.presenceInflight = new Map(); // hostId → Promise<'online' | 'offline'>
-    this.titleMigration = null; // in-flight legacy title pass (retried until clean)
+    this.probesRunning = 0;
+    this.probeQueue = [];
+    this.titleMigration = null;
     this.version = PLUGIN_VERSION;
     this.fetchImpl = (...args) => fetch(...args);
     this.updates = new PluginUpdates(this);
@@ -314,16 +323,8 @@ export class SshRemoteService extends Service {
     if (aq.result === 'host-key-unknown') return this._offerTrust(hostKeyUnknownResult(aq.err)); // TOFU: return a value, not throw (the gateway drops structured fields)
     const conn = aq.conn;
     try {
-      const fs = await conn.fs();
-      const entries = await fs.listDir(target);
-      return entries
-        .map((e) => ({ name: e.name, type: e.type, size: e.size, mtime: e.mtime }))
-        .sort((a, b) => {
-          const ad = a.type === 'dir' ? 0 : 1;
-          const bd = b.type === 'dir' ? 0 : 1;
-          if (ad !== bd) return ad - bd;
-          return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
-        });
+      const entries = await this.queryFile(conn, 'listDir', target);
+      return entries.map(e => ({ name: e.name, type: e.type, size: e.size, mtime: e.mtime }));
     } finally { this.sshPool.release?.(conn); }
   }
 
@@ -340,8 +341,7 @@ export class SshRemoteService extends Service {
     const conn = aq.conn;
     try {
       // Use conn.fs() uniformly (SFTP or exec fallback) and fs.stat directly (carries mtime; missing → undefined).
-      const fs = await conn.fs();
-      const st = await fs.stat(target);
+      const st = await this.queryFile(conn, 'stat', target);
       return st === undefined ? null : st;
     } finally { this.sshPool.release?.(conn); }
   }
@@ -470,42 +470,42 @@ export class SshRemoteService extends Service {
     } catch {
       return [];
     }
-    this.kickTitleMigration(entities);
-    const states = [];
-    for (const entity of Array.isArray(entities) ? entities : []) {
-      const localPath = entity && typeof entity.path === 'string' ? entity.path : '';
-      let mapped;
-      try {
-        mapped = mapLocalToRemote(localPath, this.env);
-      } catch {
-        mapped = null;
-      }
-      if (!mapped) continue;
-      let cfg;
-      try {
-        cfg = this.resolveStored(mapped.hostId);
-      } catch {
-        cfg = undefined;
-      }
-      if (!cfg || typeof cfg !== 'object') continue;
-      const hostName = typeof cfg.name === 'string' && cfg.name.trim().length > 0 ? cfg.name.trim() : mapped.hostId;
-      states.push({ workspaceId: String(entity.id ?? ''), hostId: mapped.hostId, hostName, remotePath: mapped.remotePath });
+    const { states, upgrades } = this._workspaceSnapshot(entities, registry);
+    if (upgrades.length && !this.titleMigration) {
+      this.titleMigration = this._renameLegacy(upgrades).catch(() => 0)
+        .finally(() => { this.titleMigration = null; });
     }
     return states;
   }
 
-  /**
-   * Start the legacy title rewrite once; the migration stays off the icon path.
-   * Older releases encoded the host into the title ("host / project" or
-   * "project · host") because the sidebar had no chip. The host is metadata
-   * now, so leaving it in the name would print it twice. Only exact auto shapes
-   * are touched (see isLegacyPlaceholderTitle); a user-edited title is kept.
-   */
-  kickTitleMigration(entities) {
-    if (this.titleMigration !== null) return;
-    this.titleMigration = this.migratePlaceholderTitles(entities)
-      .catch(() => 0)
-      .finally(() => { this.titleMigration = null; });
+  // Decode each workspace once. Keep names (never credentials) only for this
+  // pass so config changes are visible immediately, including deleted hosts.
+  _workspaceSnapshot(entities, registry = this.resolveWorkspaceRegistry()) {
+    const states = [];
+    const upgrades = [];
+    const names = new Map();
+    const root = remoteRoot(this.env);
+    for (const entity of Array.isArray(entities) ? entities : []) {
+      const directory = workspacePath(registry, entity);
+      const mapped = mapLocalUnderRoot(directory, root);
+      if (!mapped) continue;
+      const { hostId, remotePath } = mapped;
+      if (!names.has(hostId)) {
+        let cfg;
+        try { cfg = this.resolveStored(hostId); } catch { /* host unavailable */ }
+        const name = typeof cfg?.name === 'string' ? cfg.name.trim() : '';
+        names.set(hostId, cfg && typeof cfg === 'object' ? name || hostId : null);
+      }
+      const hostName = names.get(hostId);
+      if (hostName === null) continue;
+      states.push({ workspaceId: String(entity.id ?? ''), hostId, hostName, remotePath });
+      if (typeof entity.setTitle !== 'function' || !entity.title) continue;
+      const base = placeholderDisplayName(remotePath);
+      if (entity.title !== base && isLegacyPlaceholderTitle(entity.title, remotePath, hostName)) {
+        upgrades.push({ entity, old: entity.title, base });
+      }
+    }
+    return { states, upgrades };
   }
 
   /**
@@ -525,15 +525,27 @@ export class SshRemoteService extends Service {
    * probe (unreachable, auth rejected, unknown host key) is reported as
    * "offline" instead of thrown, so one dead host never blanks the whole list.
    * Hosts that are no longer configured are skipped — their rows get no dot.
-   * @returns { states: [{ workspaceId, hostId, hostName, remotePath, status: 'online'|'offline' }] }
+   * @returns { states: [{ workspaceId, hostId, hostName, remotePath, status: 'online'|'offline'|'checking' }], pending?: true }
    */
   async workspacePresence() {
     const states = this.collectWorkspaceStates();
     const hostIds = [...new Set(states.map((state) => state.hostId))];
-    const probed = await Promise.all(hostIds.map((hostId) => this.probeHostPresence(hostId)));
-    const statusOf = new Map(hostIds.map((hostId, index) => [hostId, probed[index]]));
+    const statusOf = new Map();
+    const complete = Promise.all(hostIds.map(async id => {
+      try { statusOf.set(id, await this.probeHostPresence(id)); }
+      catch { statusOf.set(id, 'offline'); }
+    }));
+    // Slow hosts keep their shared probes. Return available dots promptly
+    // instead of waiting for every timeout in a large registry.
+    if (hostIds.length > 1) {
+      let timer;
+      try {
+        await Promise.race([complete, new Promise(resolve => { timer = setTimeout(resolve, PRESENCE_RESPONSE_MS); })]);
+      } finally { clearTimeout(timer); }
+    } else await complete;
     return {
-      states: states.map((state) => ({ ...state, status: statusOf.get(state.hostId) ?? 'offline' })),
+      states: states.map(state => ({ ...state, status: statusOf.get(state.hostId) ?? 'checking' })),
+      ...(statusOf.size < hostIds.length && { pending: true }),
     };
   }
 
@@ -548,35 +560,18 @@ export class SshRemoteService extends Service {
    * @returns number of titles rewritten.
    */
   async migratePlaceholderTitles(entities) {
-    if (!Array.isArray(entities)) return 0;
+    return this._renameLegacy(this._workspaceSnapshot(entities).upgrades);
+  }
+
+  async _renameLegacy(upgrades) {
     let renamed = 0;
-    for (const entity of entities) {
-      if (!entity || typeof entity.setTitle !== 'function' || typeof entity.path !== 'string') continue;
-      let mapped;
+    for (const { entity, old, base } of upgrades) {
+      // A previous asynchronous rename can race a user's edit to this row.
+      if (entity.title !== old) continue;
       try {
-        mapped = mapLocalToRemote(entity.path, this.env);
-      } catch {
-        mapped = null;
-      }
-      if (!mapped) continue;
-      let cfg;
-      try {
-        cfg = this.resolveStored(mapped.hostId);
-      } catch {
-        cfg = undefined;
-      }
-      if (!cfg || typeof cfg !== 'object') continue;
-      const hostName = typeof cfg.name === 'string' && cfg.name.trim().length > 0 ? cfg.name.trim() : mapped.hostId;
-      const title = typeof entity.title === 'string' ? entity.title : '';
-      const base = placeholderDisplayName(mapped.remotePath);
-      if (title !== base && isLegacyPlaceholderTitle(title, mapped.remotePath, hostName)) {
-        try {
-          await entity.setTitle(base);
-          renamed += 1;
-        } catch {
-          // A failed rename is harmless: the row still renders (host chip + old title).
-        }
-      }
+        await entity.setTitle(base);
+        renamed++;
+      } catch { /* best effort, the next snapshot can retry */ }
     }
     return renamed;
   }
@@ -593,13 +588,25 @@ export class SshRemoteService extends Service {
    * @returns 'online' when the SSH banner/auth round-trip succeeds, else 'offline'.
    */
   async probeHostPresence(hostId) {
+    // Do not open a second SSH session just to test an authenticated one.
+    if (this.sshPool.hasLiveConnection?.(hostId)) {
+      this.presenceCache.delete(hostId);
+      return 'online';
+    }
     const cached = this.presenceCache.get(hostId);
     if (cached && Date.now() - cached.at < PRESENCE_TTL_MS) return cached.status;
     const inflight = this.presenceInflight.get(hostId);
     if (inflight !== undefined) return inflight;
     const probe = Promise.resolve().then(async () => {
+      if (this.probesRunning >= MAX_PRESENCE_PROBES) {
+        await new Promise(resolve => this.probeQueue.push(resolve));
+      } else {
+        this.probesRunning++;
+      }
       let status = 'offline';
       try {
+        if (this.presenceInflight.get(hostId) !== probe) return status;
+        if (this.sshPool.hasLiveConnection?.(hostId)) return 'online';
         const cfg = this.resolveStored(hostId);
         if (cfg && typeof cfg === 'object') {
           const result = await this.sshPool.testConnection(mergeTestConfig({ id: hostId }, cfg));
@@ -607,6 +614,10 @@ export class SshRemoteService extends Service {
         }
       } catch {
         status = 'offline';
+      } finally {
+        const next = this.probeQueue.shift();
+        if (next) next();
+        else this.probesRunning--;
       }
       if (this.presenceInflight.get(hostId) === probe) this.presenceCache.set(hostId, { at: Date.now(), status });
       return status;

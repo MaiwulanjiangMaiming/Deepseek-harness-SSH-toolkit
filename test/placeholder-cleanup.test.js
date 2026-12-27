@@ -1,10 +1,11 @@
 // installPlaceholderCleanup: deleting a workspace record cleans up the local placeholder directory.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, access, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, access, readFile, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { installPlaceholderCleanup } from '../index.js';
+import { mapRemoteToLocal } from '../src/workspace/router.js';
 
 function makeCtx() {
   const handlers = [];
@@ -34,14 +35,14 @@ test('put records id→path; deleted triggers rm (only inside placeholder root)'
   const [evt, handler] = ctx.handlers[0];
   assert.equal(evt, 'domain/changed');
   const wsId = 'ws-1';
-  const localPath = path.join(root, 'h1', 'YWJj');
+  const localPath = mapRemoteToLocal('h1', '/abc', { DSH_SSH_REMOTE_ROOT: root });
   handler({ domain: 'workspace', table: 'workspaces', operation: 'put', key: wsId, value: { path: localPath } });
   assert.equal(inst.byWorkspace.get(wsId), localPath);
   handler({ domain: 'workspace', table: 'workspaces', operation: 'deleted', key: wsId });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(removed.length, 1);
   assert.equal(removed[0].p, localPath);
-  assert.deepEqual(removed[0].opts, { recursive: true, force: true });
+  assert.equal(removed[0].opts, undefined);
   assert.equal(inst.byWorkspace.has(wsId), false);
 });
 
@@ -67,12 +68,36 @@ test('create/delete operation words are also supported', async () => {
   const ctx = makeCtx();
   installPlaceholderCleanup(ctx, { placeholderRoot: root, rm: async (p) => removed.push(p) });
   const handler = ctx.handlers[0][1];
-  const localPath = path.join(root, 'h1', 'eHl6');
+  const localPath = mapRemoteToLocal('h1', '/xyz', { DSH_SSH_REMOTE_ROOT: root });
   handler({ domain: 'workspace', table: 'workspaces', operation: 'create', key: 'w2', record: { path: localPath } });
   handler({ domain: 'workspace', table: 'workspaces', operation: 'delete', key: 'w2' });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(removed.length, 1);
   assert.equal(removed[0], localPath);
+});
+
+test('deleting a workspace only removes empty, canonical SSH placeholders', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'dsh-ssh-cleanup-'));
+  createdRoots.push(root);
+  const ctx = makeCtx();
+  installPlaceholderCleanup(ctx, { placeholderRoot: root });
+  const handler = ctx.handlers[0][1];
+  const remove = async directory => {
+    const event = { domain: 'workspace', table: 'workspaces', key: 'example' };
+    handler({ ...event, operation: 'put', value: { path: directory } });
+    await handler({ ...event, operation: 'deleted' });
+  };
+  const env = { DSH_SSH_REMOTE_ROOT: root };
+  const empty = mapRemoteToLocal('sample', '/empty', env);
+  const nonempty = mapRemoteToLocal('sample', '/project', env);
+  const unrelated = path.join(root, 'sample', 'ordinary');
+  for (const directory of [empty, nonempty, unrelated]) await mkdir(directory, { recursive: true });
+  const file = path.join(nonempty, 'notes.txt');
+  await writeFile(file, 'local copy');
+  for (const directory of [empty, nonempty, unrelated]) await remove(directory);
+  await assert.rejects(access(empty), { code: 'ENOENT' });
+  await access(unrelated);
+  assert.equal(await readFile(file, 'utf8'), 'local copy');
 });
 
 test('default placeholder root follows DSH_SSH_REMOTE_ROOT', () => {

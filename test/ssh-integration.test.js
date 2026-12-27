@@ -1,5 +1,5 @@
 // Local-only tests. Shell operations use disposable files. The loopback SSH
-// fixture acknowledges only the literal connection probe, never runs client text.
+// fixture serves fixed protocol probes and never executes client text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import ssh2 from 'ssh2';
@@ -81,6 +81,25 @@ test('loopback SSH: test a new host before saving, verify the exact endpoint and
       else auth.reject(['password']);
     });
     client.on('session', accept => accept().on('exec', (acceptExec, rejectExec, info) => {
+      // Exercise channel EOF and backpressure with a fixed, in-memory echo.
+      // Never execute arbitrary incoming commands on the test machine.
+      if (info.command === 'binary-echo') {
+        const channel = acceptExec();
+        channel.on('data', chunk => channel.write(chunk));
+        channel.on('end', () => { channel.exit(0); channel.end(); });
+        return;
+      }
+      if (info.command === 'stream-errors') {
+        const channel = acceptExec();
+        channel.on('error', () => {});
+        channel.stderr.on('error', () => {});
+        channel.stderr.write(Buffer.alloc(2 * 1024 * 1024 + 11, 42), err => {
+          if (err || !channel.writable) return;
+          channel.exit(2);
+          channel.end();
+        });
+        return;
+      }
       if (info.command !== 'echo ok') return rejectExec();
       const channel = acceptExec();
       channel.write('ok\n');
@@ -103,4 +122,73 @@ test('loopback SSH: test a new host before saving, verify the exact endpoint and
   const saved = await readFile(join(dir, '.ssh', 'known_hosts'), 'utf8');
   assert.ok(saved.startsWith('[127.0.0.1]:' + cfg.port + ' '));
   assert.deepEqual(await svc.testConnection({ cfg }), { ok: true, banner: 'ok' });
+  const conn = await pool.acquire(cfg);
+  assert.equal(pool.hasLiveConnection(cfg.id), true);
+  const input = Buffer.alloc(3 * 1024 * 1024 + 7);
+  for (let i = 0; i < input.length; i++) input[i] = i % 256;
+  try {
+    const result = await conn.execInput('binary-echo', (async function* () {
+      for (let i = 0; i < input.length; i += 65536) yield input.subarray(i, i + 65536);
+    })(), { timeoutMs: 3000, binary: true });
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout.length, input.length);
+    assert.equal(Buffer.compare(input, result.stdout), 0);
+    const small = input.subarray(0, 257);
+    const direct = await conn.execInput('binary-echo', small, { timeoutMs: 3000, binary: true });
+    assert.deepEqual(direct.stdout, small);
+    let bytes = 0, code;
+    for await (const item of conn.execStream('stream-errors', { timeoutMs: 3000 })) {
+      if ('exitCode' in item) code = item.exitCode;
+      else {
+        assert.equal(item.stream, 'stderr');
+        if (!bytes) await new Promise(resolve => setTimeout(resolve, 20));
+        bytes += item.chunk.length;
+      }
+    }
+    assert.equal(code, 2);
+    assert.equal(bytes, 2 * 1024 * 1024 + 11);
+    assert.equal(conn.busy, 0);
+    assert.equal((await conn.exec('echo ok')).stdout, 'ok\n');
+  } finally {
+    pool.release(conn);
+  }
+  await pool.invalidate(cfg.id);
+  assert.equal(pool.hasLiveConnection(cfg.id), false);
+});
+
+test('exec fallback sends binary input once, reads bounded ranges and rejects incomplete transfers', async t => {
+  const dir = await scratch(t);
+  const p = join(dir, "a b'c");
+  const conn = systemShell(dir);
+  const writes = [];
+  conn.execInput = async (cmd, input) => {
+    writes.push(cmd);
+    const chunks = [];
+    for await (const piece of input) chunks.push(piece);
+    const run = spawnSync('/bin/sh', ['-c', cmd], {
+      cwd: dir, input: Buffer.concat(chunks), timeout: 4000, encoding: 'utf8',
+    });
+    if (run.error) throw run.error;
+    return { code: run.status, stdout: run.stdout, stderr: run.stderr };
+  };
+  conn.execBytes = async (cmd, options) => {
+    const run = spawnSync('/bin/sh', ['-c', cmd], {
+      cwd: dir, timeout: 4000, maxBuffer: options.maxStdoutBytes,
+    });
+    if (run.error) throw run.error;
+    return { code: run.status, stdout: run.stdout, stderr: run.stderr.toString() };
+  };
+  const fs = new ExecFs(conn);
+  const input = Buffer.alloc(1024 * 1024 + 9);
+  for (let i = 0; i < input.length; i++) input[i] = i % 251;
+  await fs.writeFileAtomic(p, (async function* () { yield input.subarray(0, 3); yield input.subarray(3); })());
+  assert.equal(writes.length, 1);
+  assert.ok(!writes[0].includes('base64'));
+  assert.equal(Buffer.compare(await readFile(p), input), 0);
+  assert.equal(Buffer.compare(await fs.readBytes(p, { offset: 7, length: 700_000 }), input.subarray(7, 700_007)), 0);
+  await fs.writeFileAtomic(join(dir, 'empty'), Buffer.alloc(0));
+  conn.execInput = async () => ({ code: 0, stdout: '2\n' });
+  await assert.rejects(fs.writeFileAtomic(p, input), /incomplete upload/);
+  assert.equal(Buffer.compare(await readFile(p), input), 0);
+  assert.equal((await readdir(dir)).length, 2);
 });

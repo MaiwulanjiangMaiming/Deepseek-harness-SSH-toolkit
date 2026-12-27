@@ -21,7 +21,7 @@
 // log file with a cursor (equivalent to job_output); done polls the status file
 // plus process-alive probes to derive the final state.
 //
-// Key contract: the official registry (dsh-jobs-local) calls job.readOutput()
+// DSH 0.4 consumes log deltas via handle.append. Older registries call job.readOutput()
 // without awaiting it (dsh-jobs-local/lib/index.js L190) and returns its value
 // directly as the job_output text field, which must be a string (lossless JSON).
 // So readOutput must return a string synchronously (a Promise would make
@@ -39,6 +39,7 @@
 // per-field matches the official ProcessOutcome (dsh-tool-bash/lib/index.js
 // L21-30): completed → {status:'completed', detail:'exit code: N'}; killed →
 // {status:'killed', detail:'signal: TERM'}.
+import { StringDecoder } from 'node:string_decoder';
 import { SshError, shellQuoteSingle } from './ssh/pool.js';
 
 // Default poll interval (ms), overridable via config.remoteJobPollMs.
@@ -91,7 +92,7 @@ export function parseSpawnPid(text) {
 // spawn is async). conn: an acquired SshConn; kind: the kind used for registration
 // (official bash uses 'bash').
 // Returns { cancel, done, readOutput }; startup info (_meta/_state) is attached for tests.
-export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollMs }) {
+export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollMs, onOutput }) {
   const t = token();
   const logPath = jobDir + '/' + t + '.log';
   const statusPath = jobDir + '/' + t + '.status';
@@ -125,20 +126,24 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  async function isAlive() {
-    if (state.pid === null) {
-      await spawned;
-      if (state.pid === null) return true; // startup failure is surfaced via done
-    }
-    const r = await conn.exec(buildAliveProbeCommand(state.pid), { timeoutMs: 10_000 });
-    return /ALIVE/.test(r.stdout);
+  async function probeProcess() {
+    // One round trip for PID and exit status. Check the PID first: if it
+    // has exited normally the status write has already happened.
+    const file = shellQuoteSingle(statusPath);
+    const cmd = buildAliveProbeCommand(state.pid)
+      + '; if test -f ' + file + '; then head -c 64 ' + file + '; else echo PENDING; fi';
+    const r = await conn.exec(cmd, { timeoutMs: 10_000, maxStdoutBytes: 4096 });
+    const result = /^(ALIVE|DEAD)\r?\n(PENDING|\d+)$/.exec(r.stdout.trim());
+    if (result) return { alive: result[1] === 'ALIVE', ec: result[2] === 'PENDING' ? null : Number(result[2]) };
+    // Compatibility with shells/adapters that only report liveness.
+    return { alive: /ALIVE/.test(r.stdout), ec: state.cancelled ? null : await readStatusFile() };
   }
 
   async function readStatusFile() {
     if (state.pid === null) await spawned;
     try {
       const fs = await conn.fs();
-      const bytes = await fs.readBytes(statusPath);
+      const bytes = await fs.readBytes(statusPath, { length: 64 });
       const n = parseInt(String(bytes).trim(), 10);
       return Number.isFinite(n) ? n : null;
     } catch {
@@ -152,6 +157,28 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
   const MAX_LOG_BYTES = 4 * 1024 * 1024;
   let logSize = 0;
   let logRefresh = null;
+  let decoder = new StringDecoder('utf8');
+  let chunks = [], first = 0, pendingBytes = 0, finished = false;
+  function resetBuffer() {
+    chunks = [];
+    first = pendingBytes = 0;
+    decoder = new StringDecoder('utf8');
+  }
+  function append(bytes) {
+    if (!bytes.length) return;
+    chunks.push(bytes);
+    pendingBytes += bytes.length;
+    if (pendingBytes <= MAX_LOG_BYTES) return;
+    decoder = new StringDecoder('utf8');
+    while (pendingBytes > MAX_LOG_BYTES) {
+      const part = chunks[first];
+      const drop = Math.min(part.length, pendingBytes - MAX_LOG_BYTES);
+      if (drop === part.length) chunks[first++] = null;
+      else chunks[first] = part.subarray(drop);
+      pendingBytes -= drop;
+    }
+    if (first > 256 && first * 2 > chunks.length) { chunks.splice(0, first); first = 0; }
+  }
   function refreshLogBuffer() {
     // The done loop and the _refresh test hook can race; share one read or the
     // same bytes are appended twice.
@@ -163,82 +190,85 @@ export function createRemoteBashJobHooks({ conn, cmd, cwd, hostId, jobDir, pollM
     try {
       const fs = await conn.fs();
       if (typeof fs.stat !== 'function') {
-        // Older/alternate fs adapters: keep the whole-file behavior.
+        // Older adapters have no range API. Retain only the unread tail.
         const bytes = await fs.readBytes(logPath);
-        buffered = bytes.toString('utf8');
-        if (cursor > buffered.length) cursor = buffered.length;
-        logSize = buffered.length;
+        if (bytes.length < logSize || bytes.length - logSize > MAX_LOG_BYTES) {
+          logSize = Math.max(0, bytes.length - MAX_LOG_BYTES);
+          resetBuffer();
+        }
+        append(Buffer.from(bytes.subarray(logSize)));
+        logSize = bytes.length;
         return;
       }
       const info = await fs.stat(logPath);
-      const size = info && typeof info.size === 'number' ? info.size : 0;
+      if (typeof info?.size !== 'number') return;
+      const size = info.size;
       if (size === logSize) return;
       if (size < logSize) { // truncated/rotated: start over
         logSize = 0;
-        buffered = '';
-        cursor = 0;
+        resetBuffer();
       }
       let start = logSize;
       if (size - start > MAX_LOG_BYTES) {
         start = size - MAX_LOG_BYTES; // huge burst: keep only the fresh tail
-        buffered = '';
-        cursor = 0;
+        resetBuffer();
       }
-      const bytes = await fs.readBytes(logPath, { offset: start, length: size - start });
-      buffered += bytes.toString('utf8');
-      if (buffered.length > MAX_LOG_BYTES) {
-        const drop = buffered.length - MAX_LOG_BYTES;
-        buffered = buffered.slice(drop);
-        cursor = Math.max(0, cursor - drop);
-      }
+      const bytes = await fs.readBytes(logPath, { offset: start, length: size - start, sizeHint: size });
+      append(bytes);
       logSize = start + bytes.length;
     } catch {
       /* pull failed (file not ready/deleted): keep the previous buffer */
     }
   }
 
-  // ── Synchronous readOutput local buffer ─────────────────────────────────
-  // The official registry.read() does not await readOutput(); job_output's text
-  // must be a string. So readOutput synchronously slices the buffered cursor delta;
-  // buffered is filled asynchronously by refreshLogBuffer() (from the done loop and test hooks).
-  let buffered = '';
-  let cursor = 0;
-  // readOutput synchronously returns the buffered text added since the last read (cursor advances by chars).
+  // The host expects synchronous deltas. Decode only unread bytes, carrying
+  // incomplete UTF-8 sequences across polls, then release the consumed data.
   const readOutput = () => {
-    const delta = buffered.slice(cursor);
-    cursor = buffered.length;
-    return delta;
+    const text = [];
+    for (let i = first; i < chunks.length; i++) text.push(decoder.write(chunks[i]));
+    if (finished) text.push(decoder.end());
+    chunks = [];
+    first = pendingBytes = 0;
+    return text.join('');
   };
+
+  // Push hosts own their output ring. Only drain the local cursor when a
+  // producer callback exists, so legacy job_output still sees every delta.
+  function publishOutput() {
+    if (!onOutput) return;
+    const delta = readOutput();
+    if (delta) onOutput(delta);
+  }
 
   // done: poll until terminated. cancel sets state.cancelled and sends the kill-tree
   // command; cancelled → killed.
   const done = (async () => {
     await spawned; // startup failure throws here → the registry records the job as failed
-    await refreshLogBuffer(); // first pull of the initial log
     for (;;) {
-      await refreshLogBuffer(); // refresh the local log buffer on every status/alive probe round
-      const alive = await isAlive();
+      const [, { alive, ec }] = await Promise.all([refreshLogBuffer(), probeProcess()]);
+      publishOutput();
       let status = null;
       if (state.cancelled) {
         if (!alive) status = { status: 'killed', detail: 'signal: TERM' };
       } else {
-        const ec = await readStatusFile();
         if (!alive && ec === null) {
           // Process exited without ever writing the status file (ec=null) = it never ran
           // the trailing printf = spawn/startup failed. This must not be flattened to
           // 'completed exit code: 0', which would fake an instant side-effect-free success.
           status = { status: 'failed', detail: 'background process exited before reporting an exit status (' + statusPath + '); spawn/startup failed' };
         } else if (!alive || ec !== null) {
-          status = { status: 'completed', detail: 'exit code: ' + (ec ?? 0) };
+          status = { status: 'completed', detail: 'exit code: ' + ec };
+          if (onOutput) status.exitCode = ec;
         }
       }
       if (status !== null) {
         await refreshLogBuffer(); // final sync before terminating (grab the full output)
+        finished = true;
+        publishOutput();
         // Best-effort cleanup of log/status files (job is done); failures are silent.
         const fs = await conn.fs().catch(() => null);
         if (fs) {
-          await fs.unlink(statusPath).catch(() => {});
-          await fs.unlink(logPath).catch(() => {});
+          await Promise.allSettled([fs.unlink(statusPath), fs.unlink(logPath)]);
         }
         return status;
       }

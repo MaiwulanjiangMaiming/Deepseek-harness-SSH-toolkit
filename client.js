@@ -1124,7 +1124,7 @@ window.__ModuleLoader__.load({
       ".dsh-remote-pathline{display:flex;width:100%;min-width:0}",
       ".dsh-remote-path{flex:1;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-secondary,#b8b8b8);overflow-wrap:anywhere;white-space:normal;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}",
       ".dsh-remote-list{display:flex;flex-direction:column;gap:2px;width:100%;height:240px;box-sizing:border-box;overflow-y:auto;overflow-x:hidden}",
-      ".dsh-remote-row{display:flex;align-items:center;gap:8px;width:100%;min-width:0;box-sizing:border-box;padding:6px 8px;border:none;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary,#e6e6e6);font-size:13px;line-height:18px;text-align:left;cursor:pointer}",
+      ".dsh-remote-row{flex:0 0 30px;display:flex;align-items:center;gap:8px;width:100%;min-width:0;box-sizing:border-box;padding:6px 8px;border:none;border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary,#e6e6e6);font-size:13px;line-height:18px;text-align:left;cursor:pointer}",
       ".dsh-remote-row:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2,#232529)}",
       ".dsh-remote-row:disabled{opacity:.5;cursor:default}",
       ".dsh-remote-row-file{cursor:default;color:var(--dsw-alias-label-tertiary,#9a9a9a)}",
@@ -1817,6 +1817,36 @@ window.__ModuleLoader__.load({
     // component owns the generation + reported refs (bumped on the open rising
     // edge during render — before the active tab's effects fire) and hands both
     // tabs the shared reportOutcome.
+    // 240px viewport, 30px rows and a 2px gap. Keep enough rows either
+    // side for tab navigation. Spacers preserve native scroll behaviour.
+    function directoryRange(count, scrollTop) {
+      var first = Math.max(0, Math.min(count - 32, Math.floor(scrollTop / 32) - 12));
+      return { first: first, end: Math.min(first + 32, count) };
+    }
+    function DirectoryRows(props) {
+      var position = React.useState(0);
+      var entries = props.entries;
+      var range = directoryRange(entries.length, position[0]);
+      var html = [];
+      function spacer(key, count) {
+        // The list's own gap supplies the last 2px.
+        if (count > 0) html.push(React.createElement('div', {
+          key: key, 'aria-hidden': true, style: { flex: '0 0 ' + (count * 32 - 2) + 'px' }
+        }));
+      }
+      spacer('before/', range.first);
+      for (var i = range.first; i < range.end; i++) html.push(props.renderRow(entries[i]));
+      spacer('after/', entries.length - range.end);
+      return React.createElement('div', {
+        className: 'dsh-remote-list',
+        style: { overflowAnchor: 'none' },
+        onScroll: function (e) {
+          var top = e.currentTarget.scrollTop;
+          if (directoryRange(entries.length, top).first !== range.first) position[1](top);
+        }
+      }, html);
+    }
+
     function LocalFlowBody(props) {
       var t = props.t;
       var busy = props.busy;
@@ -2056,7 +2086,7 @@ window.__ModuleLoader__.load({
       if (entries.length === 0) {
         rows = React.createElement('div', { className: 'dsh-remote-empty' }, t('local.empty'));
       } else {
-        rows = React.createElement('div', { className: 'dsh-remote-list' }, entries.map(function (entry) {
+        rows = React.createElement(DirectoryRows, { key: cwd, entries: entries, renderRow: function (entry) {
           return React.createElement('button', {
             key: entry.path,
             type: 'button',
@@ -2067,7 +2097,7 @@ window.__ModuleLoader__.load({
           }, React.createElement(React.Fragment, null,
             React.createElement(IconFolderCloseRegular, { size: 14 }),
             React.createElement('span', { className: 'dsh-remote-row-name' }, entry.name)));
-        }));
+        } });
       }
       var upTarget = upTargetOf();
       var pathBar = React.createElement('div', { className: 'dsh-remote-pathbar' },
@@ -2515,29 +2545,23 @@ window.__ModuleLoader__.load({
         });
       }
 
-      // Case-insensitive substring filter, directories first, prefix matches before
-      // later-in-the-name matches, then alphabetical — the stock host order minus the
-      // rows that do not match what the user typed.
-      function filterEntries(list, query) {
-        var q = String(query || '').trim().toLowerCase();
-        if (!q) return list;
+      // Compute case folding once per entry while filtering. The original
+      // ordering (directories, prefix hits, alphabetic) is also used by Enter.
+      var visible = React.useMemo(function () {
+        var q = filter.trim().toLowerCase();
+        if (!q) return entries;
         var out = [];
-        for (var i = 0; i < list.length; i++) {
-          if (String(list[i].name).toLowerCase().indexOf(q) !== -1) out.push(list[i]);
+        for (var i = 0; i < entries.length; i++) {
+          var entry = entries[i];
+          var name = String(entry.name).toLowerCase();
+          var at = name.indexOf(q);
+          if (at >= 0) out.push({ entry: entry, name: name, rank: (entry.type === 'dir' ? 0 : 2) + (at === 0 ? 0 : 1) });
         }
         out.sort(function (a, b) {
-          var ad = a.type === 'dir' ? 0 : 1;
-          var bd = b.type === 'dir' ? 0 : 1;
-          if (ad !== bd) return ad - bd;
-          var ap = String(a.name).toLowerCase().indexOf(q) === 0 ? 0 : 1;
-          var bp = String(b.name).toLowerCase().indexOf(q) === 0 ? 0 : 1;
-          if (ap !== bp) return ap - bp;
-          var an = String(a.name).toLowerCase();
-          var bn = String(b.name).toLowerCase();
-          return an < bn ? -1 : an > bn ? 1 : 0;
+          return a.rank - b.rank || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         });
-        return out;
-      }
+        return out.map(function (item) { return item.entry; });
+      }, [entries, filter]);
       // Focus the filter when a directory is shown so the user can type the first
       // letters immediately (the dialog opened from a click; nothing else needs focus).
       React.useEffect(function () {
@@ -2587,7 +2611,6 @@ window.__ModuleLoader__.load({
           )
         );
       } else if (phase === 'browse') {
-        var visible = filterEntries(entries, filter);
         var rows;
         if (visible.length === 0) {
           // Keep the fixed-height list box even when nothing matches, so the dialog
@@ -2596,7 +2619,8 @@ window.__ModuleLoader__.load({
             React.createElement('div', { className: 'dsh-remote-empty' },
               filter.trim() ? t('filterNone', { query: filter.trim() }) : t('emptyDir')));
         } else {
-          rows = React.createElement('div', { className: 'dsh-remote-list' }, visible.map(function (entry) {
+          rows = React.createElement(DirectoryRows, {
+            key: JSON.stringify([hostId, cwd, filter]), entries: visible, renderRow: function (entry) {
             var isDir = entry.type === 'dir' || entry.type === 'link'; // a link may point at a directory
             var inner = isDir
               ? React.createElement(React.Fragment, null,
@@ -2611,7 +2635,7 @@ window.__ModuleLoader__.load({
               onClick: isDir ? function () { enterDir(entry); } : undefined,
               title: (entry.type === 'link' ? entry.name + ' · symlink' : entry.name) + (entry.size !== undefined ? ' · ' + entry.size + ' B' : '')
             }, inner);
-          }));
+          } });
         }
         var curHostTitle = '';
         for (var ci = 0; ci < hosts.length; ci++) {
@@ -2925,19 +2949,10 @@ window.__ModuleLoader__.load({
     // row registers key:'bash' at default priority 0 (dsh-client-ui-tool/lib/client.js:
     // 1252-1266); here the same key is registered at priority -1, and the lowest
     // priority renders (dsh-client-ui-slots/lib/index.js:68-73,122), taking over the
-    // official bash view. The standard kit injects useSessions/sessionId/t etc. props
-    // per session  — identical to what BashRow receives — so the official rendering can
-    // be reproduced verbatim.
-    // ── The single difference ──
-    // Before rendering, the terminal card's cwd (its final displayed value) is decoded
-    // from the remote placeholder: when it matches <...>/remote/<hostId>/<base64url>,
-    // it is decoded into a readable remote path, otherwise returned as-is. A local
-    // path never matches this shape, so its cwd passes through unchanged and displays
-    // byte-identically to the official render (no regression).
-    // The model/rendering logic is synced verbatim from
-    // @deepseek-ai/dsh-client-ui-tool@0.1.0-rc.7 (pure display layer, no core changes;
-    // follow the repo's existing "inlined verbatim copy" convention when syncing on
-    // DSH upgrades).
+    // official bash view. DSH 0.4 builds its terminal from the raw call and output
+    // and owns the expanded state via useDisclosure. Reuse that native component
+    // with a display-only cwd projection. The legacy callView/resultView renderer
+    // below remains available on hosts without that contract.
     var SSH_BASH_CSS = {
       "ioLabel": "CY-8Ka_ioLabel",
       "chevron": "CY-8Ka_chevron",
@@ -3024,8 +3039,46 @@ window.__ModuleLoader__.load({
       }
       return cwd;
     }
-    // ── The model/render logic below is synced verbatim from the official
-    //    dsh-client-ui-tool (tool-call-model + bash-sample) ──
+    // The native Bash view reads the cwd from result metadata or a session
+    // selector. Keep the session, stored transcript and command inputs untouched.
+    function displayBashProps(block, useSessions) {
+      var meta = block.meta;
+      if (meta && typeof meta.cwd === "string") {
+        var cwd = sshDecodeRemoteCwd(meta.cwd);
+        if (cwd !== meta.cwd) {
+          block = Object.assign({}, block, { meta: Object.assign({}, meta, { cwd: cwd }) });
+        }
+      }
+      function useDisplaySessions(selector) {
+        return sshDecodeRemoteCwd(useSessions(selector));
+      }
+      return { block: block, useSessions: useDisplaySessions };
+    }
+    function bashViewFor(slots) {
+      if (typeof slots.entries !== "function") return BashSshRow;
+      return function BashWithRemoteCwd(props) {
+        var nativeHooks = typeof props.useDisclosure === "function" && typeof props.useSessions === "function";
+        // Preserve block identity for the native view's memoized output parser.
+        var display = React.useMemo(function () {
+          return nativeHooks ? displayBashProps(props.block, props.useSessions) : null;
+        }, [nativeHooks, props.block, props.useSessions]);
+        if (display) {
+          // entries() includes the shadowed priority-zero row. Resolve it at
+          // render time so module reloads cannot leave a stale component.
+          var rows = slots.entries("tool.call.toolview");
+          for (var i = 0; i < rows.length; i++) {
+            var row = rows[i];
+            if (row.options.key === "bash" && (row.options.priority ?? 0) === 0 &&
+                row.locale === "conversation" && !row.inject && row.component !== BashWithRemoteCwd) {
+              return React.createElement(row.component, Object.assign({}, props, display));
+            }
+          }
+        }
+        return React.createElement(BashSshRow, props);
+      };
+    }
+
+    // Match the legacy Bash card, but leave hidden request/output text unformatted.
     var SSH_TOOL_VARIANTS = {
       bash: "bash", pwsh: "bash", read: "read", web_fetch: "read", web_search: "search",
       grep: "search", glob: "search", write: "write", edit: "edit", run_code: "code",
@@ -3047,12 +3100,6 @@ window.__ModuleLoader__.load({
     function sshClassifyTool(toolName) {
       return SSH_TOOL_VARIANTS[toolName] ?? "others";
     }
-    function sshRelativizeToCwd(text, cwd) {
-      if (cwd === void 0 || cwd === "") return text;
-      var root = cwd.replace(/[\\/]+$/, "");
-      if (text.startsWith(root + "/") || text.startsWith(root + "\\")) return text.slice(root.length + 1);
-      return text;
-    }
     function sshParseArgs(argsRaw) {
       try { return JSON.parse(argsRaw); } catch (e) { return; }
     }
@@ -3070,13 +3117,6 @@ window.__ModuleLoader__.load({
       if (picked !== void 0) return sshFirstLine(picked);
       for (var k in parsed) { var v = parsed[k]; if (typeof v === "string" && v !== "") return sshFirstLine(v); }
       return sshFirstLine(argsRaw);
-    }
-    function sshDeriveFilePath(variant, argsRaw) {
-      if (variant !== "read" && variant !== "write" && variant !== "edit") return void 0;
-      var parsed = sshParseArgs(argsRaw);
-      if (typeof parsed !== "object" || parsed === null) return void 0;
-      var picked = sshPickString(parsed, ["path", "file_path"]);
-      return picked === void 0 ? void 0 : sshFirstLine(picked);
     }
     function sshDeriveBody(variant, argsRaw) {
       if (argsRaw === "") return null;
@@ -3098,24 +3138,24 @@ window.__ModuleLoader__.load({
       if (parts.length === 0 && node.error !== void 0) parts.push(node.error.name + ": " + node.error.code);
       return parts.join("\n");
     }
-    function sshToolRowModel(toolName, block) {
+    function sshToolRowModel(toolName, block, terminal) {
       var variant = sshClassifyTool(toolName);
       var done = "kind" in block;
       var argsRaw = (done ? block.call && block.call.argsRaw : block.argsRaw) ?? "";
       var state = !done ? "running" : block.error && block.error.code === "interrupted" ? "stopped" : block.isError ? "error" : "ok";
-      var base = argsRaw === "" ? block.callId : sshRelativizeToCwd(sshDeriveSummary(variant, argsRaw), void 0);
       var toolTitle = SSH_TOOL_TITLES[toolName];
-      var summary = variant === "others" && toolName !== "" && toolTitle === void 0 ? toolName + " · " + base : base;
-      var output = done ? sshResultText(block) || null : null;
-      var errorSummary = state === "error" && output !== null ? sshFirstLine(output) : null;
+      var summary = terminal && terminal.description;
+      if (summary == null) {
+        var base = argsRaw === "" ? block.callId : sshDeriveSummary(variant, argsRaw);
+        summary = variant === "others" && toolName !== "" && toolTitle === void 0 ? toolName + " · " + base : base;
+      }
+      var output = state === "error" ? sshResultText(block) || null : null;
       return {
-        variant: variant,
         title: toolTitle ?? SSH_VARIANT_TITLES[variant],
         summary: summary,
-        filePath: sshDeriveFilePath(variant, argsRaw),
-        body: sshDeriveBody(variant, argsRaw),
+        body: !terminal && state === "error" ? sshDeriveBody(variant, argsRaw) : null,
         output: output,
-        errorSummary: errorSummary,
+        errorSummary: output !== null ? sshFirstLine(output) : null,
         state: state
       };
     }
@@ -3168,7 +3208,7 @@ window.__ModuleLoader__.load({
       var sep = root.indexOf("\\") !== -1 && String(viewCwd).indexOf("/") === -1 ? "\\" : "/";
       return sshNormalizeSegments(root + sep + String(viewCwd));
     }
-    function sshTerminalCardModel(block, sessionCwd) {
+    function sshTerminalCardModel(block, sessionCwd, expanded) {
       var call = block.callView && block.callView.card === "terminal" ? block.callView : null;
       if (!("kind" in block)) {
         if (call === null) return null;
@@ -3188,7 +3228,7 @@ window.__ModuleLoader__.load({
         card: {
           command: result.title ?? (call !== null ? call.title : void 0) ?? "",
           cwd: call === null ? void 0 : sshResolveTerminalCwd(call.cwd, sessionCwd),
-          output: result.output,
+          output: expanded ? result.output : void 0,
           exitCode: result.exitCode,
           signal: result.signal,
           running: false
@@ -3226,19 +3266,18 @@ window.__ModuleLoader__.load({
       if (state === "stopped") return t("bash.stopped");
       return null;
     }
-    // ── BashSshRow: a verbatim reproduction of the official BashRow
-    //    (dsh-client-ui-tool/lib/client.js:1146-1247); the only difference is that the
-    //    cwd passed to the terminal card is first decoded from the remote placeholder
-    //    (sshDecodeRemoteCwd); non-matching local input passes through unchanged, so
-    //    the display matches the official one. ──
+    // Render the stock terminal with remote placeholder paths decoded.
     function BashSshRow(props) {
       var toolName = props.toolName, block = props.block, sessionId = props.sessionId,
         useSessions = props.useSessions, inspect = props.inspect, t = props.t;
-      var model = sshToolRowModel(toolName, block);
       var sessionCwd = useSessions ? useSessions(function (list) {
         return list.byId && list.byId[sessionId] ? list.byId[sessionId].cwd : void 0;
       }) : void 0;
-      var terminal = sshTerminalCardModel(block, sessionCwd);
+      var expandedState = React.useState(false);
+      var expanded = expandedState[0];
+      var setExpanded = expandedState[1];
+      var terminal = sshTerminalCardModel(block, sessionCwd, expanded);
+      var model = sshToolRowModel(toolName, block, terminal);
       // The only difference: only the terminal card's final displayed cwd string is
       // changed (decode placeholder → readable remote path).
       if (terminal !== null && terminal.card && typeof terminal.card.cwd === "string") {
@@ -3246,9 +3285,6 @@ window.__ModuleLoader__.load({
       }
       var state = model.state === "ok" && terminal !== null && sshTerminalFailed(terminal) ? "error" : model.state;
       var status = sshStateStatus(state, t);
-      var expandedState = React.useState(false);
-      var expanded = expandedState[0];
-      var setExpanded = expandedState[1];
       var genericError = terminal === null && model.state === "error" && (model.body !== null || model.output !== null);
       var expandable = terminal !== null || genericError;
       var open = expanded && expandable;
@@ -3327,32 +3363,30 @@ window.__ModuleLoader__.load({
     // identity stock drag and menus already rely on — so the dot rides that node
     // as an attribute and is painted by CSS ::after. No DOM node is inserted
     // into React's child list, so reconciliation cannot fight it.
-    // Poll every 20s; the host keeps each probe for 45s (longer than one poll),
-    // so an idle sidebar dials a host about once a minute, not every tick.
+    // The presence response already contains identities. One poll suffices.
     function installPresenceDots(ctx, remoteCall) {
       if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
       var t = ctx.locale.bind("workspace.ssh");
       var ATTR = "data-ssh-presence";
       var REMOTE_ATTR = "data-ssh-remote";
       var HOST_ATTR = "data-ssh-host";
-      var identityById = {};
-      var statusById = {};
+      var SELECTOR = '[data-row-key^="workspace:"]';
+      var identityById = Object.create(null);
+      var statusById = Object.create(null);
+      var visibleIds = new Set();
       var disposed = false;
       var pollTimer = null;
       var paintTimer = null;
       var identityInflight = null;
       var presenceInflight = null;
       var identityRetries = 0;
-      var identityRetryPending = false;
-      var presencePending = false;
-      var lastRowSignature = "";
+      var retryTimer = null;
+      var presenceTimer = null;
+      var generation = 0;
+      var localTicks = 0;
 
       function rows() {
-        try {
-          return document.querySelectorAll('[data-row-key^="workspace:"]');
-        } catch (err) {
-          return [];
-        }
+        return document.querySelectorAll(SELECTOR);
       }
       // The title span is stock-rendered; it is the only element carrying the
       // CSS-module suffix "_title" inside a workspace row (the row itself is
@@ -3388,39 +3422,32 @@ window.__ModuleLoader__.load({
           remotePath: typeof state.remotePath === "string" ? state.remotePath : "",
         };
       }
-      function applyIdentities(states) {
-        var next = {};
-        for (var i = 0; i < states.length; i++) {
-          var identity = identityOf(states[i]);
-          if (identity) next[identity.workspaceId] = identity;
-        }
-        identityById = next;
-      }
-      function applyPresence(states) {
-        var next = {};
+      function applyStates(states, probed) {
+        var next = Object.create(null);
+        var statuses = Object.create(null);
         for (var i = 0; i < states.length; i++) {
           var state = states[i];
-          if (!state || typeof state.workspaceId !== "string") continue;
-          if (state.status === "online" || state.status === "offline") next[state.workspaceId] = state.status;
-          // Presence carries the same identity fields. Keep the fast map usable
-          // when the identity RPC is unavailable or raced the mount.
-          var extra = identityOf(state);
-          if (extra && (!identityById[state.workspaceId] || identityById[state.workspaceId].hostName !== extra.hostName)) {
-            identityById[state.workspaceId] = extra;
+          var identity = identityOf(state);
+          if (!identity) continue;
+          var id = identity.workspaceId;
+          next[id] = identity;
+          if (probed) {
+            if (state.status === "online" || state.status === "offline") statuses[id] = state.status;
+          } else if (identityById[id] && identityById[id].hostId === identity.hostId) {
+            statuses[id] = statusById[id];
           }
         }
-        statusById = next;
+        identityById = next;
+        statusById = statuses;
       }
-      function paint() {
-        paintTimer = null;
-        if (disposed) return;
-        var nodes = rows();
-        var keys = [];
+      function paint(nodes) {
+        var ids = new Set();
+        var added = false;
         for (var i = 0; i < nodes.length; i++) {
           var row = nodes[i];
-          var key = row.getAttribute("data-row-key") || "";
-          keys.push(key);
-          var id = key.slice("workspace:".length);
+          var id = row.getAttribute("data-row-key").slice("workspace:".length);
+          ids.add(id);
+          if (!visibleIds.has(id)) added = true;
           var identity = identityById[id];
           if (!identity) {
             if (row.hasAttribute(ATTR) || row.hasAttribute(REMOTE_ATTR)) clearRow(row);
@@ -3443,111 +3470,131 @@ window.__ModuleLoader__.load({
             }
           }
         }
-        var signature = keys.join("|");
-        if (signature !== lastRowSignature) {
-          lastRowSignature = signature;
-          if (signature !== "") requestIdentities();
-        }
+        visibleIds = ids;
+        return added;
       }
-      function schedulePaint() {
-        if (disposed || paintTimer !== null) return;
-        if (typeof document !== "undefined" && document.hidden) return;
-        // Coalesce mutation bursts (chat streaming, tool cards) instead of querying
-        // the whole document every 120ms.
-        paintTimer = window.setTimeout(paint, 300);
+      function canPoll() {
+        return !disposed && !document.hidden && visibleIds.size > 0;
+      }
+      function hasRemoteRow() {
+        for (var id of visibleIds) if (identityById[id]) return true;
+        return false;
+      }
+      function refreshRows(force) {
+        if (disposed || document.hidden) return;
+        var added = paint(rows());
+        if (!canPoll() || (!force && !added)) return;
+        generation++;
+        return requestIdentities();
+      }
+      function containsRow(nodes) {
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (node.nodeType !== 1) continue;
+          if (node.matches(SELECTOR) || (node.firstElementChild && node.querySelector(SELECTOR))) return true;
+        }
+        return false;
+      }
+      // Chat token updates, tool cards and editor changes must never trigger
+      // document-wide rescans. Still handle replaced titles and recycled rows.
+      function onMutations(records) {
+        if (disposed) return;
+        var dirty = false;
+        for (var i = 0; i < records.length; i++) {
+          var record = records[i];
+          var target = record.target;
+          if (record.type === "attributes") {
+            if (target.hasAttribute(REMOTE_ATTR) && !target.matches(SELECTOR)) clearRow(target);
+            if (target.matches(SELECTOR) || (record.oldValue || "").startsWith("workspace:")) dirty = true;
+          } else if (!dirty && !document.hidden && paintTimer === null
+              && (target.closest(SELECTOR) || containsRow(record.addedNodes) || containsRow(record.removedNodes))) {
+            dirty = true;
+          }
+        }
+        if (!dirty || document.hidden || paintTimer !== null) return;
+        paintTimer = window.setTimeout(function () {
+          paintTimer = null;
+          refreshRows(false);
+        }, 80);
       }
       function schedulePresence(delay) {
-        if (disposed || presencePending) return;
-        presencePending = true;
-        var run = function () {
-          presencePending = false;
+        if (!canPoll() || presenceTimer !== null) return;
+        presenceTimer = window.setTimeout(function () {
+          presenceTimer = null;
           requestPresence();
-        };
-        if (typeof window.requestIdleCallback === "function") {
-          window.requestIdleCallback(run, { timeout: delay });
-        } else {
-          window.setTimeout(run, delay);
-        }
+        }, delay || 1000);
       }
       function scheduleIdentityRetry() {
-        if (disposed || identityRetryPending) return;
+        if (!canPoll() || retryTimer !== null) return;
         if (identityRetries >= 5) {
-          // Fast identity unavailable (old host or repeated failures): let the
-          // presence RPC fill the identity fields as a slower fallback.
-          schedulePresence(0);
+          // Compatibility with hosts that only expose workspacePresence.
+          schedulePresence();
           return;
         }
-        identityRetries += 1;
-        identityRetryPending = true;
-        window.setTimeout(function () {
-          identityRetryPending = false;
+        identityRetries++;
+        retryTimer = window.setTimeout(function () {
+          retryTimer = null;
           requestIdentities();
         }, 500);
       }
       function requestIdentities() {
-        if (disposed || (typeof document !== "undefined" && document.hidden)) return Promise.resolve(false);
-        if (rows().length === 0) return Promise.resolve(false);
-        if (identityInflight !== null) return identityInflight;
+        if (!canPoll()) return;
+        if (identityInflight) return identityInflight;
+        var version = generation;
         var call = remoteCall("workspaceIdentities");
-        var run = Promise.resolve().then(function () { return call(); }).then(function (response) {
-          if (disposed) return false;
+        identityInflight = Promise.resolve().then(function () { return call(); }).then(function (response) {
+          if (!canPoll() || version !== generation) return;
           var value = unwrapRemoteResponse(response);
-          if (value === null) {
-            scheduleIdentityRetry();
-            return false;
-          }
-          applyIdentities(Array.isArray(value.states) ? value.states : []);
+          if (value === null) { scheduleIdentityRetry(); return; }
+          applyStates(Array.isArray(value.states) ? value.states : [], false);
           identityRetries = 0;
-          paint();
-          schedulePresence(1000);
-          return true;
+          if (retryTimer !== null) window.clearTimeout(retryTimer);
+          retryTimer = null;
+          if (paint(rows())) generation++;
+          if (hasRemoteRow()) schedulePresence();
         }, function () {
-          scheduleIdentityRetry();
-          return false;
+          if (version === generation) scheduleIdentityRetry();
+        }).finally(function () {
+          identityInflight = null;
+          if (version !== generation) requestIdentities();
         });
-        var tracked = run.then(function (ok) {
-          if (identityInflight === tracked) identityInflight = null;
-          return ok;
-        });
-        identityInflight = tracked;
-        return tracked;
+        return identityInflight;
       }
       function requestPresence() {
-        if (disposed || (typeof document !== "undefined" && document.hidden)) return Promise.resolve();
-        if (rows().length === 0) return Promise.resolve();
-        if (presenceInflight !== null) return presenceInflight;
+        if (!canPoll()) return;
+        if (presenceInflight) return presenceInflight;
+        var version = generation;
         var call = remoteCall("workspacePresence");
-        var run = Promise.resolve().then(function () { return call(); }).then(function (response) {
-          if (disposed) return;
+        presenceInflight = Promise.resolve().then(function () { return call(); }).then(function (response) {
+          if (!canPoll() || version !== generation) return;
           var value = unwrapRemoteResponse(response);
           if (value === null) return;
-          applyPresence(Array.isArray(value.states) ? value.states : []);
-          paint();
-        }, function () {});
-        var tracked = run.then(function () {
-          if (presenceInflight === tracked) presenceInflight = null;
+          applyStates(Array.isArray(value.states) ? value.states : [], true);
+          refreshRows(false);
+          if (value.pending && hasRemoteRow()) schedulePresence(3000);
+        }, function () {}).finally(function () {
+          presenceInflight = null;
+          if (version !== generation && hasRemoteRow()) schedulePresence();
         });
-        presenceInflight = tracked;
-        return tracked;
+        return presenceInflight;
       }
       function onVisibilityChange() {
-        if (typeof document !== "undefined" && !document.hidden) {
-          schedulePaint();
-          requestIdentities();
-        }
+        if (!document.hidden) refreshRows(true);
       }
       var watchRoot = document.body || document.documentElement;
       if (!watchRoot) return;
-      var observer = new MutationObserver(schedulePaint);
-      observer.observe(watchRoot, { childList: true, subtree: true });
+      var observer = new MutationObserver(onMutations);
+      observer.observe(watchRoot, {
+        childList: true, subtree: true, attributeFilter: ["data-row-key"], attributeOldValue: true
+      });
       if (typeof document.addEventListener === "function") document.addEventListener("visibilitychange", onVisibilityChange);
       pollTimer = window.setInterval(function () {
-        return Promise.all([requestIdentities(), requestPresence()]);
+        if (!canPoll() || identityInflight || presenceTimer !== null || retryTimer !== null) return;
+        if (hasRemoteRow()) return requestPresence();
+        // Rarely re-check a local-only registry in case a host was restored.
+        if (++localTicks % 3 === 0 || identityRetries) return requestIdentities();
       }, 20000);
-      // Paint identities immediately from local data; probe hosts slightly later
-      // so startup no longer waits for (or floods) SSH connections.
-      requestIdentities();
-      schedulePresence(1000);
+      refreshRows(true);
       ctx.effect(function () {
         return function () {
           disposed = true;
@@ -3555,8 +3602,12 @@ window.__ModuleLoader__.load({
           if (typeof document.removeEventListener === "function") document.removeEventListener("visibilitychange", onVisibilityChange);
           if (pollTimer !== null) window.clearInterval(pollTimer);
           if (paintTimer !== null) window.clearTimeout(paintTimer);
+          if (retryTimer !== null) window.clearTimeout(retryTimer);
+          if (presenceTimer !== null) window.clearTimeout(presenceTimer);
           var nodes = rows();
-          for (var i = 0; i < nodes.length; i++) clearRow(nodes[i]);
+          for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].hasAttribute(REMOTE_ATTR) || nodes[i].hasAttribute(ATTR)) clearRow(nodes[i]);
+          }
         };
       }, "dsh-ssh-toolkit: sidebar presence dots");
     }
@@ -3582,6 +3633,26 @@ window.__ModuleLoader__.load({
       var controller = createController(ctx.remote, getSsh, remoteError);
       controller.setMountFailureSource(function () { return mountFailure; });
 
+      // A local chat does not need the host registry or the user's SSH config.
+      // Settings can mount before the gateway is ready (and twice in StrictMode).
+      var settingsRequested = false;
+      var opening = null;
+      var autoScanned = false;
+      function openSettings() {
+        settingsRequested = true;
+        if (!sshService) return;
+        if (opening) return opening;
+        var service = sshService;
+        var pending = controller.load().then(function () {
+          // Wait for saved names before filtering import candidates.
+          if (service !== sshService || autoScanned || controller.store.getSnapshot().status !== 'ready') return;
+          autoScanned = true;
+          return controller.scan();
+        }).finally(function () { if (opening === pending) opening = null; });
+        opening = pending;
+        return pending;
+      }
+
       // Mount the Typert remote contribution so ctx.remote.ssh.* works.
       // $mount registers its own effect on the caller fiber; the returned disposer
       // is for manual teardown only. The first load must wait for the mount to finish
@@ -3594,7 +3665,7 @@ window.__ModuleLoader__.load({
       });
 
       ctx.effect(function () {
-        var refresh = function () { controller.load(); };
+        var refresh = function () { if (settingsRequested) controller.load(); };
         var disposers = [ctx.on("connection/reset", refresh)];
         // Hosts now live in the dsh_ssh_hosts storage domain, so the settings
         // document event no longer describes them. Keep the subscription
@@ -3613,17 +3684,16 @@ window.__ModuleLoader__.load({
         };
       }, "dsh-ssh-toolkit: settings refresh");
 
-      // remote.ssh is registered by the api-gateway framework under a flattened key on
-      // its own fiber; to access ctx.remote.ssh from the plugin fiber, the flattened key
-      // must be explicitly injected (cf. dsh-client-runtime's inject "remote.commands").
+      // Cordis in DSH 0.4 normalizes "remote.ssh" to "remote:ssh" for us.
+      // The dotted spelling covers both generations in a single child fiber.
       // Wait for readiness on a child fiber: adding it to the main inject directly
       // deadlocks (it waits on the service, which $mount inside apply registers). The
       // mount-failure path still surfaces the real cause via mountReady.catch above.
       ctx.inject(["remote.ssh"], function (sshCtx) {
         if (mountFailure !== null) return;
         sshService = sshCtx.remote.ssh;
-        controller.load();
-        controller.scan();
+        opening = null;
+        if (settingsRequested) openSettings();
       });
 
       // directoryFlow occupant locale (workspace.ssh).
@@ -3637,7 +3707,7 @@ window.__ModuleLoader__.load({
           checkUpdate: remoteCall('checkUpdate'),
           refreshUpdate: remoteCall('refreshUpdate'),
           installUpdate: remoteCall('installUpdate'),
-          load: controller.load,
+          load: openSettings,
           beginAdd: controller.beginAdd,
           beginEdit: controller.beginEdit,
           cancelForm: controller.cancelForm,
@@ -3682,7 +3752,7 @@ window.__ModuleLoader__.load({
           key: "bash",
           priority: -1,
           locale: "conversation",
-        }, BashSshRow);
+        }, bashViewFor(ctx.slots));
       });
 
       // Fill BOTH directoryFlow holes with the combined picker at

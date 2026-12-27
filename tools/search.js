@@ -1,14 +1,17 @@
-// dsh-ssh-toolkit — search tools (glob/grep) extracted from tools.js via mechanical slice
+// dsh-ssh-toolkit — search tools (glob/grep)
 // Provides searchErrorFor + buildSearchCaps + createGlobTool/createGrepTool for buildRoutedToolDefinitions.
 // Plain JS/ESM, no build step.
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import { StringDecoder } from 'node:string_decoder';
+import { setImmediate as yieldToIO } from 'node:timers/promises';
+import { toolCwd } from '../src/workspace/current.js';
 import { routeByCwd, resolveRemotePath } from '../src/workspace/router.js';
 import { SshError } from '../src/ssh/pool.js';
 import {
   GLOB_MAX_RESULTS, GREP_MAX_LINE_BYTES, GREP_MAX_MATCHES, RAW_OUTPUT_MAX_BYTES, SEARCH_META_MAX_BYTES,
   SEARCH_TIMEOUT_MS, SearchError,
   buildRemoteGlobCommand, buildRemoteGrepCommand, formatRetainedGrep, globCardPage, globSearchMeta,
-  grepSearchMeta, parseGlobArgs, parseGlobOutput, parseGrepArgs, parseGrepOutput,
+  grepSearchMeta, parseGlobArgs, iterateGlobOutput, parseGrepArgs, iterateGrepOutput,
   presentGlobCall, presentGlobResult, presentGrepCall, presentGrepResult, renderGlobPaths,
   retainGrepMatches, rgGlobToRegExp, toWorkdirRelative,
 } from '../src/tools/search-core.js';
@@ -20,6 +23,7 @@ function toolErrorText(err, hostId, extra) {
 
 export function searchErrorFor(err, hostId, toolName, cmd) {
   if (err instanceof SearchError) return err;
+  if (err?.name === 'AbortError' || err?.stage === 'exec-aborted') return new SearchError(toolName + ' search cancelled', 'SEARCH_ABORTED');
   if (err instanceof SshError || (err && err.name === 'SshError')) {
     if (err.stage === 'exec-timeout') return new SearchError(toolName + ' search timed out on remote (host ' + hostId + '): ' + err.message, 'SEARCH_ABORTED');
     if (err.stage === 'exec-output-overflow') return new SearchError(toolName + ' search produced too much output (host ' + hostId + '); narrow pattern, path, or include', 'SEARCH_RAW_OUTPUT_OVERFLOW');
@@ -28,7 +32,44 @@ export function searchErrorFor(err, hostId, toolName, cmd) {
   return new Error(toolErrorText(err, hostId, 'command: ' + cmd));
 }
 
-// searchCaps verbatim from tools.js:532-540 wrapped as factory
+// Process complete records as the channel delivers them. A name, a line or
+// a UTF-8 code point may span packets. Yield to other sessions between bursts.
+async function searchOutput(conn, cmd, caps, signal, consume) {
+  const options = { timeoutMs: caps.timeoutMs, maxStdoutBytes: caps.rawOutputMaxBytes, signal };
+  if (typeof conn.execStream !== 'function') {
+    const result = await conn.exec(cmd, options);
+    consume(result.stdout);
+    return result;
+  }
+  const decoder = new StringDecoder('utf8');
+  const stderr = [];
+  const partial = [];
+  let code = -1, work = 0;
+  for await (const item of conn.execStream(cmd, options)) {
+    signal?.throwIfAborted();
+    if ('exitCode' in item) { code = item.exitCode; break; }
+    if (item.stream === 'stderr') stderr.push(item.chunk);
+    else {
+      const text = decoder.write(item.chunk);
+      const cut = text.lastIndexOf('\n') + 1;
+      if (cut) {
+        const lines = text.slice(0, cut);
+        consume(partial.length ? partial.join('') + lines : lines);
+        partial.length = 0;
+      }
+      if (cut < text.length) partial.push(text.slice(cut));
+    }
+    work += item.chunk.length;
+    if (work >= 256 * 1024) {
+      await yieldToIO();
+      work = 0;
+    }
+  }
+  partial.push(decoder.end());
+  if (partial.length > 1 || partial[0]) consume(partial.join(''));
+  return { code, stderr: Buffer.concat(stderr).toString('utf8') };
+}
+
 export function buildSearchCaps(config = {}) {
   return {
     sampleOverCapGlobResults: config.sampleOverCapGlobResults ?? false,
@@ -62,22 +103,23 @@ export function createGlobTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
     },
     async execute(args, exec) {
       const input = parseGlobArgs(args);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('glob', args, exec);
       abortIfSignalled(exec);
       const root = input.path === undefined ? route.remoteCwd : resolveRemotePath(input.path, route.remoteCwd, cwd);
       const cmd = buildRemoteGlobCommand(root, input.pattern);
       const matcher = rgGlobToRegExp(input.pattern);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
-        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes, signal: exec.signal });
-        if (r.code !== 0) throw new SearchError('glob search failed on remote (exit ' + r.code + ', host ' + route.hostId + ')' + (r.stderr.trim() ? ': ' + r.stderr.trim().slice(0, 400) : ''), 'SEARCH_FAILED');
         const paths = [];
-        for (const entry of parseGlobOutput(r.stdout)) {
-          const display = toWorkdirRelative(entry.path, route.remoteCwd);
-          if (matcher.test(display)) paths.push(display);
-        }
+        const r = await searchOutput(conn, cmd, searchCaps, exec.signal, text => {
+          for (const entry of iterateGlobOutput(text)) {
+            const display = toWorkdirRelative(entry.path, route.remoteCwd);
+            if (matcher.test(display)) paths.push(display);
+          }
+        });
+        if (r.code !== 0) throw new SearchError('glob search failed on remote (exit ' + r.code + ', host ' + route.hostId + ')' + (r.stderr.trim() ? ': ' + r.stderr.trim().slice(0, 400) : ''), 'SEARCH_FAILED');
         return { root: input.path === undefined ? '.' : toWorkdirRelative(root, route.remoteCwd), paths };
       } catch (err) {
         throw searchErrorFor(err, route.hostId, 'glob', cmd);
@@ -115,25 +157,32 @@ export function createGrepTool({ ctx, searchCaps, delegateLocal, acquireRemote, 
     },
     async execute(args, exec) {
       const input = parseGrepArgs(args);
-      const cwd = exec.agent?.session?.header?.cwd;
+      const cwd = toolCwd(exec);
       const route = routeByCwd(cwd);
       if (route.kind === 'local') return delegateLocal('grep', args, exec);
       abortIfSignalled(exec);
       const root = input.path === undefined ? route.remoteCwd : resolveRemotePath(input.path, route.remoteCwd, cwd);
       const cmd = buildRemoteGrepCommand(root, input.pattern, input.include);
-      const { pool, conn } = await acquireRemote(ctx, route.hostId);
+      const { pool, conn } = await acquireRemote(ctx, route.hostId, exec.signal);
       try {
-        const r = await conn.exec(cmd, { timeoutMs: searchCaps.timeoutMs, maxStdoutBytes: searchCaps.rawOutputMaxBytes, signal: exec.signal });
+        const matches = [];
+        let previous, display;
+        const r = await searchOutput(conn, cmd, searchCaps, exec.signal, text => {
+          for (const match of iterateGrepOutput(text)) {
+            if (match.path !== previous) {
+              previous = match.path;
+              display = toWorkdirRelative(previous, route.remoteCwd);
+            }
+            match.path = display;
+            matches.push(match);
+          }
+        });
         if (r.code === 2) {
           const stderr = r.stderr.trim();
           if (/invalid|error|usage/i.test(stderr)) throw new SearchError('grep pattern rejected by remote grep (host ' + route.hostId + '): ' + stderr.slice(0, 400), 'SEARCH_INVALID_PATTERN');
           throw new SearchError('grep search failed on remote (exit 2, host ' + route.hostId + '): ' + stderr.slice(0, 400), 'SEARCH_FAILED');
         }
         if (r.code !== 0 && r.code !== 1) throw new SearchError('grep search failed on remote (exit ' + r.code + ', host ' + route.hostId + ')' + (r.stderr.trim() ? ': ' + r.stderr.trim().slice(0, 400) : ''), 'SEARCH_FAILED');
-        const matches = [];
-        for (const match of parseGrepOutput(r.stdout)) {
-          matches.push({ path: toWorkdirRelative(match.path, route.remoteCwd), lineNumber: match.lineNumber, line: match.line });
-        }
         return { matches };
       } catch (err) {
         throw searchErrorFor(err, route.hostId, 'grep', cmd);

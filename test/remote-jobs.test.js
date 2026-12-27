@@ -274,3 +274,38 @@ test('job output refresh appends only new bytes', async () => {
   conn.setFile(hooks._meta.statusPath, '0');
   await hooks.done;
 });
+
+test('log deltas keep multibyte characters split across reads, discard old bytes on truncation', async () => {
+  const conn = makeFakeConn();
+  const job = createRemoteBashJobHooks({ conn, cmd: 'test', cwd: '/tmp', hostId: 'h', pollMs: 10 });
+  await job._spawned;
+  const bytes = Buffer.from('abc开始📦结束');
+  let output = '';
+  for (let i = 1; i <= bytes.length; i++) {
+    conn._sftp._files.set(job._meta.logPath, bytes.subarray(0, i));
+    await job._refresh();
+    output += job.readOutput();
+  }
+  assert.equal(output, bytes.toString());
+  conn.setFile(job._meta.logPath, 'new');
+  await job._refresh();
+  assert.equal(job.readOutput(), 'new');
+  conn.setFile(job._meta.statusPath, '0');
+  await job.done;
+  assert.equal(job.readOutput(), '');
+});
+
+test('combined process status avoids a second file request and reports the actual exit code', async () => {
+  const conn = makeFakeConn();
+  const original = conn.exec;
+  conn.exec = async cmd => {
+    if (!cmd.startsWith('kill -0')) return original(cmd);
+    assert.match(cmd, /head -c 64/);
+    return { code: 0, stdout: 'DEAD\n17\n', stderr: '' };
+  };
+  const accesses = [];
+  conn._sftp.readBytes = async p => { accesses.push(p); return Buffer.from('0'); };
+  const job = createRemoteBashJobHooks({ conn, cmd: 'test', cwd: '/tmp', hostId: 'h' });
+  assert.deepEqual(await job.done, { status: 'completed', detail: 'exit code: 17' });
+  assert.deepEqual(accesses, []);
+});

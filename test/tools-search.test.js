@@ -439,3 +439,47 @@ test('local glob/grep missing official tool → clear error', async () => {
   await assert.rejects(ctx._registered.get('glob').execute({ pattern: '*' }, exec), /unavailable locally/);
   await assert.rejects(ctx._registered.get('grep').execute({ pattern: 'x' }, exec), /unavailable locally/);
 });
+
+test('a metadata cap includes partial matches of an oversized first file without cutting unicode', () => {
+  const items = Array.from({ length: 100 }, (_, i) => ({ path: '目录/"文件".js', line: '你好📦\n'.repeat(10), lineNumber: i + 1 }));
+  const result = grepSearchMeta({ items, seen: items.length, truncated: false }, 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 1024);
+  assert.equal(result.total, 100);
+  assert.equal(result.truncated, true);
+  assert.ok(result.files[0].matches.length > 0);
+  assert.equal(result.files[0].matches[0].line, items[0].line);
+  const paths = ['a', 'b', 'c', '长'.repeat(400)];
+  const page = globSearchMeta({ items: paths, truncated: false }, 4, 80);
+  assert.deepEqual(page.paths, paths.slice(0, 3));
+  assert.equal(page.total, 4);
+  assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 80);
+});
+
+
+test('streaming searches preserve split UTF-8, partial lines and nonzero exits', async () => {
+  const { pool, conn } = makePool(async () => assert.fail('unexpected buffered exec'));
+  let text = '/work/目录/📁.ts:5:你好\n/work/目录/📁.ts:6:第二行:自带冒号\n/work/end:10:last';
+  let stderr = '', exitCode = 0, releases = 0;
+  conn.execStream = async function* () {
+    for (const byte of Buffer.from(text)) yield { stream: 'stdout', chunk: Buffer.from([byte]) };
+    for (const byte of Buffer.from(stderr)) yield { stream: 'stderr', chunk: Buffer.from([byte]) };
+    yield { exitCode };
+  };
+  pool.release = () => releases++;
+  const ctx = makeCtx({ hosts: HOSTS, sshPool: pool });
+  apply(ctx);
+  const grep = ctx._registered.get('grep');
+  const glob = ctx._registered.get('glob');
+  const exec = makeExec('h1', '/work');
+  assert.deepEqual((await grep.execute({ pattern: '.' }, exec)).matches, [
+    { path: '目录/📁.ts', lineNumber: 5, line: '你好' },
+    { path: '目录/📁.ts', lineNumber: 6, line: '第二行:自带冒号' },
+    { path: 'end', lineNumber: 10, line: 'last' },
+  ]);
+  text = '5.5\t/work/目录/📁.ts\n/work/other.txt\n/work/last.ts';
+  assert.deepEqual((await glob.execute({ pattern: '*.ts' }, exec)).paths, ['目录/📁.ts', 'last.ts']);
+  stderr = 'invalid expression';
+  exitCode = 2;
+  await assert.rejects(grep.execute({ pattern: '.' }, exec), { code: 'SEARCH_INVALID_PATTERN' });
+  assert.equal(releases, 3);
+});

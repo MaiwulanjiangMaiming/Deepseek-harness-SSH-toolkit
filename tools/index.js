@@ -3,9 +3,9 @@
 // Exports registerRoutedTools (the registration entry reused by the agent/created hook) and apply(ctx)
 // (the local-delegation registration helper, used only by tests and verify scripts).
 //
-// Routing: exec.agent.session.header.cwd being a placeholder path (~/.dsh/remote/<hostId>/<enc>) → remote
+// Routing: the current DSH working directory is an SSH placeholder and no native host is bound → remote
 // (SSH); otherwise local → delegate to the host's globally registered same-named tool via
-// ctx.tools.get(name).execute(args, exec) (byte-for-byte identical, hard constraint 4). The official tool
+// its original scoped definition captured before shadowing the registry. The official tool
 // packages (dsh-tool-bash/dsh-tool-fs) do not export a reusable execute function (only
 // Config/apply/inject/name), but they are already globally registered in the host composition
 // (@deepseek-ai/dsh-base/cordis.patch.yml) — we reuse their registered definitions.
@@ -23,6 +23,8 @@ import { ESCALATION_TARGETS, approveEscalation, validateEscalationArgs } from '@
 import { buildSearchCaps, createGlobTool, createGrepTool } from './search.js';
 import { buildFsCaps, createReadTool, createWriteTool, createEditTool, createReadImageTool } from './fs.js';
 import { createBashTool } from './bash.js';
+import { toolCwd } from '../src/workspace/current.js';
+import { routeByCwd } from '../src/workspace/router.js';
 
 export const name = 'dsh-ssh-toolkit-tools';
 // shell/fs are injected to read sandboxMode, matching how the official tools advertise
@@ -43,13 +45,13 @@ function getHostConfig(ctx, hostId) {
   return { ...host, id: hostId };
 }
 
-async function acquireRemote(ctx, hostId) {
+async function acquireRemote(ctx, hostId, signal) {
   const pool = ctx.get('sshPool');
   if (!pool || typeof pool.acquire !== 'function') {
     throw new Error('sshPool service unavailable — is the dsh-ssh-toolkit host plugin (bundle) loaded? (tools need the bundle patch row "dsh-ssh-toolkit")');
   }
   const cfg = getHostConfig(ctx, hostId);
-  const conn = await pool.acquire(cfg);
+  const conn = await pool.acquire(cfg, { signal });
   return { pool, conn, cfg };
 }
 
@@ -86,8 +88,7 @@ function resolveRemoteSandboxMode(ctx, exec) {
 // the model explicitly passed sandbox_permissions; at 0, remote escalation is meaningless (approval can only
 // relax the local executor, not the remote path) — bail with the official-shaped "unavailable" message
 // (mirroring dsh-tool-fs resolvePolicy / dsh-tool-bash approveBashEscalation: "sandbox_permissions is not
-// available in this composition"). The official path also errors under danger-full-access (approveEscalation's
-// "not strictly wider"), so only the schema exposure is adjusted here, not the behavior.
+// available in this composition").
 async function resolveRemoteEffectiveMode(ctx, exec, args, toolName, escalationModes, subject) {
   validateEscalationArgs(args.sandbox_permissions, args.justification);
   const standingMode = resolveRemoteSandboxMode(ctx, exec);
@@ -95,6 +96,11 @@ async function resolveRemoteEffectiveMode(ctx, exec, args, toolName, escalationM
   if (escalationModes.length === 0) {
     const capability = subject === 'command' ? 'executor' : 'filesystem';
     throw new Error(`sandbox_permissions is not available in this composition (no sandboxing ${capability} to escalate)`);
+  }
+  // The 0.3 RC treats narrower requests as a no-op and keeps full access.
+  // Preserve the 0.2 remote adapter's rejection before any SSH acquisition.
+  if (standingMode === 'danger-full-access' && args.sandbox_permissions === 'workspace-write') {
+    throw new Error('sandbox escalation to "workspace-write" is not strictly wider than this call\'s current "danger-full-access" mode');
   }
   return approveEscalation(
     {
@@ -125,7 +131,7 @@ export const ROUTED_TOOL_NAMES = ['bash', 'read', 'write', 'edit', 'read_image',
 // tool in the agent's view carrying this marker is a routed implementation).
 export const ROUTED_TOOL_MARKER = Symbol('dsh-ssh-toolkit/routed-tool');
 
-function buildRoutedToolDefinitions(ctx, config = {}) {
+function buildRoutedToolDefinitions(ctx, config, originals) {
   const fsCaps = buildFsCaps(config);
   const backgroundEnabled = config.enableRunInBackground ?? true;
   // remoteRouting=true marks a "pure remote routing" registration (agent/created hook, only serves
@@ -144,36 +150,63 @@ function buildRoutedToolDefinitions(ctx, config = {}) {
   // Local branch: delegate to the official same-named tool registered in the host composition
   // (byte-for-byte identical). If missing (e.g. tool-bash disabled on win32) → a clear error.
   function delegateLocal(toolName, args, exec) {
-    const official = ctx.tools.get(toolName);
-    if (official === undefined) {
+    const official = originals.get(toolName);
+    if (typeof official?.execute !== 'function' || official[ROUTED_TOOL_MARKER]) {
       throw new Error(`tool "${toolName}" is unavailable locally: the official @deepseek-ai/dsh-tool-* implementation is not registered in this composition`);
+    }
+    if (exec.host !== undefined && official.host !== 'bound') {
+      throw new Error(`tool "${toolName}" does not support native DSH execution hosts`);
     }
     return official.execute(args, exec);
   }
 
-  return {
-  bash: createBashTool({ ctx, enableRemoteBash: config.enableRemoteBash ?? true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
-
-  read: createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abortIfSignalled }),
-
-  write: createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
-
-  edit: createEditTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
-
-  read_image: createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIfSignalled }),
-  glob: createGlobTool({ ctx, searchCaps, delegateLocal, acquireRemote, abortIfSignalled }),
-
-  grep: createGrepTool({ ctx, searchCaps, delegateLocal, acquireRemote, abortIfSignalled }),
-
+  // DSH validates the result against the shadow's schema even when a call
+  // delegates to a native host. Its 0.4 bash adds cwd and a promoted result.
+  const bashOutput = originals.get('bash')?.output;
+  const includeCwd = bashOutput?.schema?.oneOf?.some(branch => branch.properties?.cwd);
+  const defs = {
+    bash: createBashTool({ ctx, includeCwd, enableRemoteBash: config.enableRemoteBash ?? true, backgroundEnabled, bashEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
+    read: createReadTool({ ctx, fsCaps, delegateLocal, acquireRemote, abortIfSignalled }),
+    write: createWriteTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
+    edit: createEditTool({ ctx, fsCaps, fsEscalationModes, delegateLocal, acquireRemote, abortIfSignalled, resolveRemoteEffectiveMode }),
+    read_image: createReadImageTool({ ctx, delegateLocal, acquireRemote, abortIfSignalled }),
+    glob: createGlobTool({ ctx, searchCaps, delegateLocal, acquireRemote, abortIfSignalled }),
+    grep: createGrepTool({ ctx, searchCaps, delegateLocal, acquireRemote, abortIfSignalled }),
   };
+
+  if (includeCwd) defs.bash.output = bashOutput;
+
+  // DSH 0.4 introduced a local patch writer. It must never mutate the empty
+  // placeholder (or an absolute local path) on an SSH workspace's behalf.
+  const patch = originals.get('apply_patch');
+  if (patch) {
+    const base = patch.origin ?? patch;
+    defs.apply_patch = {
+      name: 'apply_patch',
+      description: 'Unavailable on SSH workspaces. Use edit or write to change remote files.',
+      parameters: base.parameters,
+      output: base.output,
+      async execute(args, exec) {
+        if (routeByCwd(toolCwd(exec)).kind === 'remote') {
+          throw new Error('apply_patch is unavailable in SSH workspaces. Use edit or write instead.');
+        }
+        return delegateLocal('apply_patch', args, exec);
+      },
+    };
+  }
+  for (const [name, official] of originals) {
+    if (official?.host !== 'bound' || !defs[name]) continue;
+    defs[name].host = 'bound';
+    // Preserve search diagnostics and image metadata in native results.
+    if (['grep', 'glob', 'read_image'].includes(name) && official.output?.schema) defs[name].output = official.output;
+  }
+  return defs;
 }
 
-/**
- * Register the named routed tools on agentCtx.tools. names must be a subset of ROUTED_TOOL_NAMES; an unknown
- * name throws (the caller converges the list). Returns the registered names.
- */
-export function registerRoutedTools(agentCtx, names, config = {}) {
-  const defs = buildRoutedToolDefinitions(agentCtx, config);
+/** Snapshot official definitions before the first scoped registration. */
+export function registerRoutedTools(agentCtx, names, config = {}, originals) {
+  originals ??= new Map(names.map(name => [name, agentCtx.tools.get?.(name)]));
+  const defs = buildRoutedToolDefinitions(agentCtx, config, originals);
   const registered = [];
   for (const name of names) {
     const def = defs[name];

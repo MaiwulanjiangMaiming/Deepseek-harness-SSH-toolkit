@@ -188,6 +188,60 @@ test('Files forwards the exact byte window for a file larger than the whole-file
   const result = await service.readBytes(scope, 'sample.pdf', { range });
   assert.equal(result.data.toString(), 'DATA');
   assert.equal(result.eof, false);
-  assert.deepEqual(calls, [['/project/sample.pdf', range]]);
+  assert.deepEqual(calls, [['/project/sample.pdf', { ...range, sizeHint: 100 * 1024 * 1024, signal: undefined }]]);
   await assert.rejects(service.readBytes(scope, 'sample.pdf'), /too-large/);
+});
+
+test('page selection matches split semantics including empty, trailing and out-of-range lines', () => {
+  for (const text of ['', '\n', 'a\nb\n', 'a\r\nb\r\n', '中文\n\n结束', 'single']) {
+    for (const offset of [1, 2, 3, 4, 5]) {
+      for (const limit of [1, 2, 20]) {
+        const lines = text.split('\n');
+        const part = lines.slice(offset - 1, offset - 1 + limit);
+        assert.deepEqual(pageOf(text, offset, limit, 1000), {
+          text: part.join('\n'), lines: part.length, eof: offset - 1 + part.length >= lines.length,
+        });
+      }
+    }
+  }
+  assert.throws(() => pageOf('中文', 1, 1, 5), /byte cap/);
+});
+
+test('sidebar awk stops after one lookahead line and tools preserve exact totals', async t => {
+  const { execFileSync } = await import('node:child_process');
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-page-'));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "q'uote.log");
+  const commands = [];
+  const conn = { async exec(cmd) {
+    commands.push(cmd);
+    const stderr = path.join(dir, 'stderr');
+    const stdout = execFileSync('/bin/sh', ['-c', '(' + cmd + ') 2>' + shellQuote(stderr)], { encoding: 'utf8' });
+    return { code: 0, stdout, stderr: await fsp.readFile(stderr, 'utf8') };
+  } };
+  for (const ending of ['', '\n']) {
+    await fsp.writeFile(file, 'first\n\n中文\nlast' + ending);
+    assert.deepEqual(await remoteTextWindow(conn, file, 2, 2, 128), { text: '\n中文', lines: 2, eof: false });
+    assert.match(commands.at(-1), /NR>e \{exit\}/);
+    assert.deepEqual(await remoteTextWindow(conn, file, 1, 2, 128, { includeTotal: true }),
+      { text: 'first\n', lines: 2, eof: false, total: 4 });
+    assert.deepEqual(await remoteTextWindow(conn, file, 9, 2, 128), { text: '', lines: 0, eof: true });
+    assert.deepEqual(await remoteTextWindow(conn, file, 4, 3, 128), { text: 'last', lines: 1, eof: true });
+    const text = '0123456789abcdef\n'.repeat(70000) + '尾行' + ending;
+    await fsp.writeFile(file, text);
+    const sizeHint = Buffer.byteLength(text);
+    const exact = { includeTotal: true, sizeHint };
+    assert.deepEqual(await remoteTextWindow(conn, file, 70001, 1, 128, exact),
+      { text: '尾行', total: 70001, lines: 1, eof: true });
+    assert.match(commands.at(-1), /sed -n/);
+    assert.equal((await remoteTextWindow(conn, file, 2, 2, 128, exact)).total, 70001);
+    assert.match(commands.at(-1), /wc -lc/);
+    const count = commands.length;
+    const stale = await remoteTextWindow(conn, file, 2, 2, 128, { includeTotal: true, sizeHint: sizeHint + 10 });
+    assert.equal(stale.total, 70001);
+    assert.equal(commands.length, count + 2, 'size mismatch retries with a single pass');
+  }
+  await fsp.writeFile(file, '');
+  assert.deepEqual(await remoteTextWindow(conn, file, 1, 1, 128, { includeTotal: true }),
+    { text: '', lines: 0, eof: true, total: 0 });
 });

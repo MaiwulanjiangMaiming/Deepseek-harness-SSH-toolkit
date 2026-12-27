@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import { createHmac, createHash } from 'node:crypto';
@@ -469,4 +470,356 @@ test('SFTP fills short packets before assembling parallel ranges', async () => {
   });
   const out = await fs.readBytes('/file', { chunk: 5, pipeline: 4 });
   assert.deepEqual(out, source);
+});
+
+test('at capacity a newly released session is immediately reusable, but leased tunnels are protected', async t => {
+  const pool = new SshPool({ maxConnections: 2 });
+  t.after(() => pool.dispose());
+  const jump = { busy: 0, leases: 1, lastUsed: 0, dispose: async () => {} };
+  const free = { busy: 0, leases: 1, dispose: async () => {} };
+  pool.conns.set('jump', jump);
+  pool.conns.set('idle', free);
+  pool.release(free);
+  const wait = t.mock.method(pool, '_waitForCapacity', () => assert.fail('there is already an idle connection'));
+  await pool._ensureCapacity({ id: 'next' });
+  assert.equal(wait.mock.callCount(), 0);
+  assert.deepEqual([...pool.conns.keys()], ['jump']);
+});
+
+test('an old transport close cannot disconnect a reconnected host', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  const old = conn.client = new EventEmitter();
+  old.on('end', conn._onClose);
+  old.on('close', conn._onClose);
+  old.emit('end');
+  assert.equal(conn._dead, true);
+  conn._resetDeadState();
+  const replacement = conn.client = new EventEmitter();
+  old.emit('close');
+  assert.equal(conn.client, replacement);
+  assert.equal(conn._dead, false);
+  await conn.dispose();
+});
+
+test('SFTP reopens a closed subsystem without redialing or losing its replacement', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  let opens = 0;
+  conn.client = { sftp(cb) { opens++; cb(null, new EventEmitter()); } };
+  conn._ready = Promise.resolve(conn);
+  const [a, b] = await Promise.all([conn.sftp(), conn.sftp()]);
+  assert.equal(a.sftp, b.sftp);
+  a.sftp.emit('end');
+  const next = await conn.sftp();
+  a.sftp.emit('close');
+  assert.equal((await conn.sftp()).sftp, next.sftp);
+  assert.equal(opens, 2);
+  await conn.dispose();
+});
+
+
+test('cancel and timeout while opening an exec channel close late arrivals without retry', async () => {
+  for (const abort of [false, true]) {
+    const signal = new AbortController();
+    const conn = new SshConn({ id: 'fixture' });
+    let finish, calls = 0, closed = 0;
+    conn.client = { exec(cmd, cb) { calls++; finish = cb; } };
+    conn._ready = Promise.resolve(conn);
+    const operation = conn.exec('fixture', { signal: signal.signal, timeoutMs: abort ? 1000 : 15 });
+    if (abort) {
+      await new Promise(r => setImmediate(r));
+      signal.abort();
+    }
+    await assert.rejects(operation, { stage: abort ? 'exec-aborted' : 'exec-timeout' });
+    finish(null, { close() { closed++; } });
+    assert.deepEqual([calls, closed, conn.busy], [1, 1, 0]);
+    await conn.dispose();
+  }
+});
+
+test('command cancellation or a short connect timeout stops waiting for a shared reconnect without running late', { timeout: 3000 }, async () => {
+  for (const cancel of [false, true]) {
+    const conn = new SshConn({ id: 'fixture', connectTimeoutMs: cancel ? 2000 : 15 });
+    const ready = Promise.withResolvers();
+    const controller = new AbortController();
+    conn._ready = ready.promise;
+    let opens = 0;
+    conn._doExecChannel = async () => { opens++; throw new Error('unexpected channel'); };
+    const operation = conn.exec('fixture', { timeoutMs: 60000, signal: controller.signal });
+    if (cancel) controller.abort();
+    await assert.rejects(operation, { stage: cancel ? 'exec-aborted' : 'exec-timeout' });
+    ready.resolve(conn);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(opens, 0);
+    assert.equal(await conn.connect(), conn);
+    await conn.dispose();
+  }
+});
+
+test('simultaneous channel failures use just one replacement connection', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  conn.client = {};
+  conn._ready = Promise.resolve(conn);
+  let dials = 0;
+  conn._connectInner = async () => {
+    dials++;
+    await new Promise(r => setImmediate(r));
+    conn.client = { fresh: true };
+    return conn;
+  };
+  conn._doExecChannel = async () => {
+    if (!conn.client?.fresh) throw new Error('Not connected');
+    return conn.client;
+  };
+  const channels = await Promise.all(Array.from({ length: 10 }, () => conn._execChannel('fixture')));
+  assert.equal(dials, 1);
+  assert.ok(channels.every(client => client === conn.client));
+  await conn.dispose();
+});
+
+test('dispose during setup prevents delayed keys from starting a transport', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  let finish;
+  conn._readKnownHosts = async () => [];
+  conn._loadPrivateKey = () => new Promise(r => { finish = r; });
+  const connecting = conn.connect();
+  await conn.dispose();
+  finish(undefined);
+  await assert.rejects(connecting, { stage: 'connect-cancelled' });
+  assert.equal(conn.client, null);
+});
+
+test('a slow streaming reader applies backpressure and an early return releases its channel', async () => {
+  const conn = new SshConn({ id: 'fixture' });
+  const stream = new EventEmitter();
+  stream.stderr = new EventEmitter();
+  let paused = 0, resumed = 0, closed = 0;
+  stream.pause = stream.stderr.pause = () => { paused++; };
+  stream.resume = stream.stderr.resume = () => { resumed++; };
+  stream.close = () => { closed++; stream.emit('close', 0); };
+  conn._execChannel = async () => stream;
+  const iterator = conn.execStream('fixture');
+  const first = iterator.next();
+  await new Promise(r => setImmediate(r));
+  for (let i = 0; i < 8; i++) (i % 2 ? stream : stream.stderr).emit('data', Buffer.alloc(65536, i));
+  assert.equal(paused, 2);
+  assert.equal((await first).value.stream, 'stderr');
+  for (let i = 1; i < 6; i++) assert.equal((await iterator.next()).value.chunk[0], i);
+  assert.equal(resumed, 2);
+  await iterator.return();
+  assert.equal(closed, 1);
+  assert.equal(stream.listenerCount('data') + stream.stderr.listenerCount('data'), 0);
+});
+
+
+test('a channel close does not discard paused stderr or pin busy channels on cancellation', { timeout: 3000 }, async () => {
+  for (const cancel of [false, true]) {
+    const conn = new SshConn({ id: 'fixture' });
+    const stream = new PassThrough({ autoDestroy: false });
+    stream.stderr = new PassThrough({ autoDestroy: false });
+    stream.close = () => { stream.end(); stream.stderr.end(); };
+    stream.on('end', () => stream.emit('close', 2));
+    conn.client = { exec(_, cb) { cb(null, stream); } };
+    conn._ready = Promise.resolve(conn);
+    const iterator = conn.execStream('fixture');
+    const first = iterator.next();
+    await new Promise(r => setImmediate(r));
+    for (let i = 0; i < 10; i++) stream.stderr.write(Buffer.alloc(65536, i));
+    assert.ok(stream.stderr.isPaused());
+    assert.equal((await first).value.chunk[0], 0);
+    if (cancel) {
+      await iterator.return();
+    } else {
+      // ssh2 emits channel close at stdout EOF even if stderr has a tail.
+      stream.stderr.end();
+      stream.emit('close', 2);
+      await new Promise(r => setImmediate(r));
+      let bytes = 65536, code;
+      for await (const item of iterator) {
+        if ('exitCode' in item) code = item.exitCode;
+        else bytes += item.chunk.length;
+      }
+      assert.equal(bytes, 10 * 65536);
+      assert.equal(code, 2);
+    }
+    await new Promise(r => setImmediate(r));
+    assert.equal(conn.busy, 0);
+    assert.equal(stream.stderr.readableLength, 0);
+  }
+});
+
+test('cancelling the last capacity waiter drops the queued dial; cancelling one shared waiter preserves the other', async t => {
+  const dials = [];
+  t.mock.method(SshConn.prototype, '_connectInner', async function () { dials.push(this.id); return this; });
+  const pool = new SshPool({ maxConnections: 1, capacityWaitMs: 1000 });
+  t.after(() => pool.dispose());
+  const a = await pool.acquire({ id: 'a' });
+  const alone = new AbortController();
+  const b = pool.acquire({ id: 'b' }, { signal: alone.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pool.waiters.length, 1);
+  alone.abort();
+  await assert.rejects(b, { name: 'AbortError' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pool.waiters.length, 0);
+  assert.equal(pool.pending.has('b'), false);
+  const shared = new AbortController();
+  const cancel = pool.acquire({ id: 'c' }, { signal: shared.signal });
+  const keep = pool.acquire({ id: 'c' });
+  await new Promise(resolve => setImmediate(resolve));
+  shared.abort();
+  await assert.rejects(cancel, { name: 'AbortError' });
+  assert.equal(pool.pending.get('c').leases, 1);
+  pool.release(a);
+  const c = await keep;
+  assert.deepEqual(dials, ['a', 'c']);
+  pool.release(c);
+});
+
+test('a stalled jump tunnel has its own deadline and closes transport channels arriving late', async t => {
+  const pool = new SshPool({ getHost: id => ({ id }) });
+  t.after(() => pool.dispose());
+  const jump = new SshConn({ id: 'jump' });
+  let late;
+  jump.connect = async () => jump;
+  jump.client = { forwardOut(src, port, dest, destPort, cb) { late = cb; } };
+  t.mock.method(pool, '_acquire', async () => jump);
+  const open = await pool._sock({ id: 'dest', host: 'example.invalid', proxyJump: 'jump', connectTimeoutMs: 10 }, new Set());
+  await assert.rejects(open(), { stage: 'proxy-jump', hostId: 'dest', message: /timed out/ });
+  let closed = false;
+  late(null, { close() { closed = true; } });
+  assert.equal(closed, true);
+});
+
+test('independent jump chains leave room for targets and drain all queued routes', async t => {
+  const hosts = new Map();
+  const pool = new SshPool({ maxConnections: 4, capacityWaitMs: 1000, getHost: id => hosts.get(id) });
+  t.after(() => pool.dispose());
+  let peak = 0;
+  t.mock.method(SshConn.prototype, '_connectInner', async function () {
+    peak = Math.max(peak, pool.conns.size);
+    await new Promise(r => setImmediate(r));
+    return this;
+  });
+  const tasks = Array.from({ length: 12 }, async (_, i) => {
+    const jump = 'jump-' + i;
+    hosts.set(jump, { id: jump });
+    if (i % 3 === 2) {
+      const next = 'outer-' + i;
+      hosts.set(next, { id: next });
+      hosts.get(jump).proxyJump = next;
+    }
+    const conn = await pool.acquire({ id: 'dest-' + i, proxyJump: jump });
+    await new Promise(r => setImmediate(r));
+    assert.equal(conn.options.sock.jump.id, jump);
+    pool.release(conn);
+  });
+  await Promise.all(tasks);
+  assert.equal(peak, 4);
+  assert.equal(pool.waiters.length + pool.routeWaiters.length + pool.pending.size + pool.openingRoutes.size, 0);
+  for (const conn of pool.conns.values()) {
+    const dependents = [...pool.conns.values()].filter(other => other.options.sock?.jump === conn);
+    assert.equal(conn.leases, dependents.length);
+  }
+});
+
+test('overlapping routes share one hop, and cancelled routes never open their own hop', async t => {
+  const pool = new SshPool({ maxConnections: 4, getHost: id => ({ id }) });
+  t.after(() => pool.dispose());
+  const ready = Promise.withResolvers();
+  const dials = [];
+  t.mock.method(SshConn.prototype, '_connectInner', async function () {
+    dials.push(this.id);
+    await ready.promise;
+    return this;
+  });
+  const group = ['a', 'b', 'c'].map(id => pool.acquire({ id, proxyJump: 'shared.invalid' }));
+  const controller = new AbortController();
+  const other = pool.acquire({ id: 'd', proxyJump: 'another.invalid' }, { signal: controller.signal });
+  await new Promise(r => setImmediate(r));
+  assert.equal(pool.pending.get('shared.invalid').leases, 3);
+  assert.equal(pool.routeWaiters.length, 1);
+  controller.abort();
+  await assert.rejects(other, { name: 'AbortError' });
+  ready.resolve();
+  for (const conn of await Promise.all(group)) pool.release(conn);
+  assert.deepEqual(dials.sort(), ['a', 'b', 'c', 'shared.invalid']);
+  assert.equal(pool.routeWaiters.length, 0);
+});
+
+test('abort, invalidation and a late dial failure can release a shared jump only once', async t => {
+  const pool = new SshPool({ maxConnections: 2, getHost: id => ({ id }) });
+  t.after(() => pool.dispose());
+  const started = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  t.mock.method(SshConn.prototype, '_connectInner', async function () {
+    if (this.id === 'jump') return this;
+    started.resolve();
+    return delayed.promise;
+  });
+  const jump = await pool.acquire({ id: 'jump' });
+  const controller = new AbortController();
+  const operation = pool.acquire({ id: 'dest', proxyJump: 'jump' }, { signal: controller.signal });
+  await started.promise;
+  assert.equal(jump.leases, 2);
+  controller.abort();
+  await pool.invalidate('dest');
+  await assert.rejects(operation, { name: 'AbortError' });
+  delayed.reject(new Error('late failure'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(jump.leases, 1);
+  assert.equal(pool._idleVictim(Date.now(), 0), null);
+  pool.release(jump);
+});
+
+test('impossible jump chains fail before a dial or capacity wait', async t => {
+  const pool = new SshPool({ maxConnections: 1, getHost: id => ({ id, host: 'jump.invalid' }) });
+  t.after(() => pool.dispose());
+  const dial = t.mock.method(SshConn.prototype, '_connectInner', () => assert.fail('impossible jump chain'));
+  await assert.rejects(pool.acquire({ id: 'host', proxyJump: 'jump' }), { stage: 'pool-capacity' });
+  assert.equal(pool.waiters.length, 0);
+  assert.equal(dial.mock.callCount(), 0);
+});
+
+test('pool stays bounded when many hosts and concurrent consumers compete', async t => {
+  const pool = new SshPool({ maxConnections: 3, capacityWaitMs: 1000 });
+  t.after(() => pool.dispose());
+  let high = 0;
+  t.mock.method(SshConn.prototype, '_connectInner', async function () {
+    high = Math.max(high, pool.conns.size);
+    await new Promise(resolve => setImmediate(resolve));
+    return this;
+  });
+  for (let round = 0; round < 10; round++) {
+    await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+      const conn = await pool.acquire({ id: 'fixture' + (i % 20) });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(pool.conns.get(conn.id), conn);
+      pool.release(conn);
+    }));
+    assert.equal(pool.waiters.length + pool.pending.size + pool.retired.size, 0);
+    assert.ok([...pool.conns.values()].every(c => c.leases === 0));
+  }
+  assert.equal(high, 3);
+});
+
+
+test('streaming command stops on the combined stdout/stderr cap, timeout or cancellation', async () => {
+  for (const stage of ['exec-output-overflow', 'exec-aborted', 'exec-timeout']) {
+    const conn = new SshConn({ id: 'fixture' });
+    const stream = new EventEmitter();
+    stream.stderr = new EventEmitter();
+    let closed = 0;
+    stream.close = () => { closed++; stream.emit('close', 1); };
+    conn._execChannel = async () => stream;
+    const controller = new AbortController();
+    const iterator = conn.execStream('fixture', { signal: controller.signal, timeoutMs: stage === 'exec-timeout' ? 8 : 1000, maxStdoutBytes: 5 });
+    const result = iterator.next();
+    await new Promise(resolve => setImmediate(resolve));
+    if (stage === 'exec-output-overflow') {
+      stream.emit('data', Buffer.from('123'));
+      stream.stderr.emit('data', Buffer.from('456'));
+    } else if (stage === 'exec-aborted') controller.abort();
+    await assert.rejects(result, { stage });
+    assert.equal(closed, 1);
+  }
 });

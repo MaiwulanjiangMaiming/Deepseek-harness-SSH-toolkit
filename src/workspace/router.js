@@ -61,8 +61,12 @@ export function mapRemoteToLocal(hostId, remotePath, env) {
 // path starting with '/' (reversible, no traversal; a coincidentally matching
 // real local directory is never misdetected).
 export function mapLocalToRemote(localPath, env) {
+  return mapLocalUnderRoot(localPath, remoteRoot(env));
+}
+
+// Bulk registry readers can resolve the root once per consistent snapshot.
+export function mapLocalUnderRoot(localPath, root) {
   if (typeof localPath !== 'string' || localPath.length === 0) return null;
-  const root = remoteRoot(env);
   const rel = path.relative(root, localPath);
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return null;
   const segments = rel.split(path.sep);

@@ -6,8 +6,8 @@ import { SshRemoteService } from '../src/remote/service.js';
 const name = 'dsh-ssh-toolkit';
 const repo = 'MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit';
 const prefix = 'github:' + repo + '#';
-const current = '1.4.13';
-const target = '1.4.14';
+const current = '1.4.14';
+const target = '1.5.0';
 const sha = 'a'.repeat(40);
 
 function setup(t) {
@@ -77,8 +77,8 @@ test('a pinned Git install can update again, preserving selection and hot reload
 
 test('draft, prerelease, malformed and non-newer releases cannot issue tickets', async t => {
   const { host, release, calls } = setup(t);
-  for (const changes of [{ draft: true }, { prerelease: true }, { tag_name: 'v1.4.14-rc.1' },
-    { tag_name: 'v1.4.14/other' }, { tag_name: 'v' + current }, { tag_name: 'v1.4.11' }]) {
+  for (const changes of [{ draft: true }, { prerelease: true }, { tag_name: 'v' + target + '-rc.1' },
+    { tag_name: 'v' + target + '/other' }, { tag_name: 'v' + current }, { tag_name: 'v1.4.11' }]) {
     Object.assign(release, { draft: false, prerelease: false }, changes);
     const info = await host.refreshUpdate();
     assert.equal(info.updateAvailable, false);
@@ -147,7 +147,7 @@ test('wrong package name, version or bundle definition stops before pnpm', async
 test('local checkouts, other repositories and concurrently changed installs are never replaced', async t => {
   for (const change of [{ source: 'link:./local' }, { source: 'github:example/project#v' + current },
     { source: prefix + 'main' }, { source: prefix + 'v' + current + '&path:sub' },
-    { version: '1.4.15' }, { readOnlyReason: 'management-required' }, { official: true }]) {
+    { version: '1.5.1' }, { readOnlyReason: 'management-required' }, { official: true }]) {
     const x = setup(t);
     Object.assign(x.bundle, change);
     assert.equal((await x.finish()).status, 'manual');

@@ -288,3 +288,23 @@ test('read on a large log transfers a page, keeps blank lines and original line 
   assert.equal(out.totalLines, 80000);
   assert.deepEqual(out.lines, [{ number: 50, text: '' }, { number: 51, text: 'hello' }]);
 });
+
+test('large diffs retain the full edit and only trim equal complete context lines', async () => {
+  const { computeHunkDiffs, buildWindow } = await import('../tools/fs.js');
+  const before = 'old\n'.repeat(3000);
+  const after = 'new\n'.repeat(3000);
+  assert.deepEqual(computeHunkDiffs('file', before, after), [{ path: 'file', oldText: before, newText: after }]);
+  const pad = 'abc\n'.repeat(30000);
+  const [change] = computeHunkDiffs('file', pad + '原来\n' + pad, pad + '现在\n' + pad);
+  assert.equal(change.oldText, 'abc\n'.repeat(3) + '原来\n' + 'abc\nabc\nabc');
+  assert.equal(change.newText, 'abc\n'.repeat(3) + '现在\n' + 'abc\nabc\nabc');
+  const large = 'one'.repeat(65000);
+  const revised = 'two'.repeat(65000);
+  assert.deepEqual(computeHunkDiffs('file', large, revised), [{ path: 'file', oldText: large, newText: revised }]);
+  assert.deepEqual(computeHunkDiffs('file', large, large), []);
+  const view = await buildWindow(['a\nb\n', 'c\r', '\nd\n', 'e'.repeat(50000), '\nf'], {
+    offset: 3, limit: 1, maxLineLength: 200, maxBytes: 1024,
+  }, 'file');
+  assert.equal(view.totalLines, 6);
+  assert.deepEqual(view.lines, [{ number: 3, text: 'c' }]);
+});

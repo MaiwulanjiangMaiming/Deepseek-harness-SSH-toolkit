@@ -5,11 +5,12 @@
 // (the UI lives client-side).
 import { Service } from '@deepseek-ai/cordis';
 import path from 'node:path';
-import { rm } from 'node:fs/promises';
+import { rmdir } from 'node:fs/promises';
 import { SshPool } from './src/ssh/pool.js';
 import { openHostsDomain } from './src/hosts/domain.js';
 import { registerRemote } from './src/remote/service.js';
-import { routeByCwd, remoteRoot } from './src/workspace/router.js';
+import { currentWorkspace, workspacePath } from './src/workspace/current.js';
+import { routeByCwd, remoteRoot, mapLocalUnderRoot } from './src/workspace/router.js';
 import { registerRoutedTools, ROUTED_TOOL_NAMES } from './tools/index.js';
 import { installUiBridge } from './src/compat/ui-bridge.js';
 
@@ -23,10 +24,11 @@ export class SshPoolService extends Service {
     this.hostsTable = null; // opened dsh-ssh-hosts `hosts` table (set from apply's inject)
   }
 
-  acquire(cfg) { return this.pool.acquire(cfg); }
+  acquire(cfg, options) { return this.pool.acquire(cfg, options); }
   release(conn) { return this.pool.release(conn); }
   invalidate(hostId) { return this.pool.invalidate(hostId); }
   testConnection(cfg) { return this.pool.testConnection(cfg); }
+  hasLiveConnection(hostId) { return this.pool.hasLiveConnection(hostId); }
 
   /** Attach the opened hosts table (called once the storage domain is ready). */
   setHostsTable(table) {
@@ -48,30 +50,38 @@ export class SshPoolService extends Service {
 // up its corresponding local placeholder directory.
 // Event contract (same as the dsh-workspace invariant):
 // { domain:'workspace', table:'workspaces', operation, key }.
-// put/create carry the record (record.value.path or change.value.path); deleted/delete
+// put/create carry the record (direct path or default environment ID); deleted/delete
 // carry only the key (so an id→localPath map must be kept locally).
 export function installPlaceholderCleanup(ctx, opts = {}) {
   // Same root the router/creation path uses (DSH_SSH_REMOTE_ROOT > DSH_HOME > ~/.dsh);
   // deriving it independently made deletes miss placeholders under a custom root.
   const placeholderRoot = opts.placeholderRoot ?? remoteRoot(process.env);
-  const rmImpl = opts.rm ?? rm;
+  const removeEmpty = opts.rm ?? rmdir;
   const byWorkspace = new Map(); // workspaceId → localPath
+  let registry;
+  function remember(key, entity) {
+    if (!key) return;
+    byWorkspace.delete(key);
+    const localPath = workspacePath(registry, entity);
+    if (typeof localPath !== 'string' || !path.isAbsolute(localPath)) return;
+    if (path.resolve(localPath) !== localPath || !mapLocalUnderRoot(localPath, placeholderRoot)) return;
+    byWorkspace.set(key, localPath);
+  }
   const handler = (change) => {
     if (!change || change.domain !== 'workspace' || change.table !== 'workspaces') return;
     const op = change.operation;
     const key = String(change.key ?? change.id ?? '');
     if (op === 'put' || op === 'create') {
       const record = change.value ?? change.record;
-      const localPath = record?.value?.path ?? record?.path;
-      if (typeof localPath === 'string' && localPath.startsWith(placeholderRoot + path.sep) && key) {
-        byWorkspace.set(key, localPath);
-      }
+      remember(key, record?.value ?? record);
     } else if (op === 'deleted' || op === 'delete') {
       const localPath = byWorkspace.get(key);
       if (localPath) {
         byWorkspace.delete(key);
-        // Best-effort async cleanup; failures silent (a leftover placeholder is harmless).
-        Promise.resolve(rmImpl(localPath, { recursive: true, force: true })).catch(() => {});
+        if ([...byWorkspace.values()].includes(localPath)) return;
+        // rmdir atomically refuses nonempty directories. A local editor may
+        // have placed files here even though the SSH placeholder started empty.
+        return Promise.resolve(removeEmpty(localPath)).catch(() => {});
       }
     }
   };
@@ -80,13 +90,10 @@ export function installPlaceholderCleanup(ctx, opts = {}) {
   if (typeof ctx.inject === 'function') {
     ctx.inject(['workspaceRegistry'], (scope) => {
       try {
-        const registry = scope && scope.workspaceRegistry;
+        registry = scope?.workspaceRegistry;
         if (!registry || typeof registry.list !== 'function') return;
         for (const entity of registry.list()) {
-          const localPath = entity && typeof entity.path === 'string' ? entity.path : '';
-          if (entity && entity.id && localPath.startsWith(placeholderRoot + path.sep)) {
-            byWorkspace.set(String(entity.id), localPath);
-          }
+          if (entity?.id) remember(String(entity.id), entity);
         }
       } catch {
         // Registry not ready: live events still cover workspaces created later.
@@ -101,7 +108,7 @@ export function installPlaceholderCleanup(ctx, opts = {}) {
 // ── Preset-independent SSH tool routing (agent/created hook + scope shadowing) ──
 // The host plugin listens to agent/created (dsh-agent/README.zh.md: emitted
 // synchronously after setup, before the driver starts). Only when
-// agent.session.header.cwd is a remote placeholder path does it register
+// the current working directory is a remote placeholder path does it register
 // same-named routed tools on the agent's own scope (scoped shadows global,
 // dsh-tools/lib/index.js L2550; agent.ctx.tools.register → the agent's own layer).
 // Shadowing is conservative (strategy a): only tool names already present in the
@@ -121,14 +128,23 @@ export function installPlaceholderCleanup(ctx, opts = {}) {
  * createScope(loopCtx, this) → agent.ctx[kScope] = agent), so tools.get(name, agent) is
  * that agent's scoped view (global + preset standing + its own layer).
  */
-export function selectShadowNames(agent, names = ROUTED_TOOL_NAMES) {
+export function selectShadowNames(agent, names = ROUTED_TOOL_NAMES, originals) {
   const result = [];
+  const tools = agent?.ctx?.tools;
+  let programRoot;
   for (const name of names) {
-    let visible = false;
     try {
-      visible = agent?.ctx?.tools?.get(name, agent) !== undefined;
-    } catch { visible = false; }
-    if (visible) result.push(name);
+      let tool = tools?.get(name, agent);
+      // A DSH program root only exposes run_code. Inside that program,
+      // bindings resolve against the agent's scoped registrations instead.
+      if (!tool && typeof tools?.getRegistration === 'function') {
+        programRoot ??= !!tools.get('run_code', agent);
+        if (programRoot) tool = tools.getRegistration(name, agent);
+      }
+      if (!tool) continue;
+      originals?.set(name, tool);
+      result.push(name);
+    } catch { /* not visible in this composition */ }
   }
   return result;
 }
@@ -186,8 +202,8 @@ export function buildCapabilitySection(route, opts = {}) {
   const hostLabel = opts.hostLabel || (route && route.hostId) || 'remote';
   const zh = opts.zh !== false;
   const text = zh
-    ? '当前工作区在远程主机「' + hostLabel + '」上执行。bash / read / write / edit / read_image / glob / grep 在远端机器(SSH)上运行, 相对路径基于远端工作目录。技能(skill)的脚本与资源、MCP 工具以及其它宿主工具在本机(运行 DSH 的机器)执行, 与远端工作区无关; 若需在远端使用本地技能脚本, 请用绝对路径上传(git/sftp)后执行。要访问本机文件, 请使用本机绝对路径。后台任务(bash run_in_background 产生的 bash-N)用 job_list / job_output / job_kill 查询与管理; 子代理(subagent)不是后台任务, 查询其进度或状态请用 list_agents, 不要把 subagent id 当作 job_id 传给 job_output / job_kill。'
-    : 'This workspace executes on the remote host ' + hostLabel + '. bash / read / write / edit / read_image / glob / grep run on the remote machine (SSH); relative paths resolve against the remote working directory. Skill scripts and resources, MCP tools, and other host tools execute on this machine (where DSH runs), independent of the remote workspace. To use a local skill script on the remote, copy it with an absolute path (git/sftp) first. Use absolute paths to reach files on this machine. Background jobs (bash-N from bash run_in_background) are queried via job_list / job_output / job_kill; subagents are NOT jobs — check their progress with list_agents and never pass a subagent id as job_id to job_output / job_kill.';
+    ? '当前工作区在远程主机「' + hostLabel + '」上执行。bash / read / write / edit / read_image / glob / grep 在远端机器(SSH)上运行, 相对路径基于远端工作目录。请用 edit 或 write 修改远端文件，SSH 工作区不支持 apply_patch。技能(skill)的脚本与资源、MCP 工具以及其它宿主工具在本机(运行 DSH 的机器)执行, 与远端工作区无关; 若需在远端使用本地技能脚本, 请用绝对路径上传(git/sftp)后执行。要访问本机文件, 请使用本机绝对路径。后台任务(bash run_in_background 产生的 bash-N)用 job_list / job_output / job_kill 查询与管理; 子代理(subagent)不是后台任务, 查询其进度或状态请用 list_agents, 不要把 subagent id 当作 job_id 传给 job_output / job_kill。'
+    : 'This workspace executes on the remote host ' + hostLabel + '. bash / read / write / edit / read_image / glob / grep run on the remote machine (SSH); relative paths resolve against the remote working directory. Use edit or write for remote changes. SSH workspaces do not support apply_patch. Skill scripts and resources, MCP tools, and other host tools execute on this machine (where DSH runs), independent of the remote workspace. To use a local skill script on the remote, copy it with an absolute path (git/sftp) first. Use absolute paths to reach files on this machine. Background jobs (bash-N from bash run_in_background) are queried via job_list / job_output / job_kill; subagents are NOT jobs — check their progress with list_agents and never pass a subagent id as job_id to job_output / job_kill.';
   return { name: CAPABILITY_SECTION_NAME, order: CAPABILITY_SECTION_ORDER, text };
 }
 
@@ -224,11 +240,11 @@ export function resolveHostLabel(getHost, hostId) {
  * types: Synchronous listener failure vetoes publication), so it must never throw here.
  */
 export function installToolRoutingHook(ctx, opts = {}) {
-  const names = opts.names ?? ROUTED_TOOL_NAMES;
+  const names = opts.names ?? [...ROUTED_TOOL_NAMES, 'apply_patch'];
   const handler = ({ agent }) => {
     try {
-      const cwd = agent?.session?.header?.cwd;
-      if (!cwd) return; // no cwd (rare) → do not intervene
+      const { cwd, host } = currentWorkspace(agent);
+      if (!cwd || host !== undefined) return;
       const route = routeByCwd(cwd);
       if (route.kind !== 'remote') return; // local cwd → zero impact
       // Remote background jobs: register a job controller on the agent's own scope via the
@@ -249,7 +265,8 @@ export function installToolRoutingHook(ctx, opts = {}) {
         const injectOpts = { hostLabel: hostLabel, zh: opts.zh, section: opts.section };
         if (injectCapabilitySurface(agent, route, injectOpts)) capabilityInjected = true;
       }
-      const selected = selectShadowNames(agent, names);
+      const originals = new Map();
+      const selected = selectShadowNames(agent, names, originals);
       // Shell exception: the shell semantics of a remote session are determined by the remote
       // platform (Linux, has bash), independent of the host platform. bash is always registered
       // with the routed implementation in a remote-placeholder-cwd session (re-registering it on
@@ -262,7 +279,7 @@ export function installToolRoutingHook(ctx, opts = {}) {
       // those fields), eliminating the "sandbox escalation to ... is not strictly wider" loop that
       // otherwise recurred under danger-full-access. The three-mode denial semantics in policy.js
       // are unaffected.
-      registerRoutedTools(agent.ctx, selected, { ...opts.config, remoteRouting: true });
+      registerRoutedTools(agent.ctx, selected, { ...opts.config, remoteRouting: true }, originals);
       ctx.logger?.info('[dsh-ssh-toolkit] agent/created: shadowed ' + selected.join(',')
         + ' for remote cwd (host ' + route.hostId + ')' + (capabilityInjected ? ' + capability surface' : '')
         + (controllerAttached ? ' + job controller' : ' (no job controller)'));

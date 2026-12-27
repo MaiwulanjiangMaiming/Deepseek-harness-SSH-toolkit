@@ -29,7 +29,7 @@
 ## 快速开始
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 完全退出并重新打开 DSH。然后打开 **设置 → SSH 连接**，导入配置或添加主机，测试连接，
@@ -60,13 +60,13 @@ dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SS
 
 右侧栏 Files 通过 SFTP 浏览远端目录；Terminal 用 `ssh -tt` 打开远端 shell，走同一条
 跳板链。在远端工作区里附加的文件会写进那个目录，`run_in_background` 的后台任务也在
-远端执行。删除工作区时，本地占位目录会一起清理。
+远端执行。删除工作区时，仅清理空的本地占位目录。
 
 ## 环境要求
 
-- DSH 0.2.1-rc.4 到 0.2.x（rc.5 实测，rc.4 已审计）
+- DSH 0.2.1-rc.4 起的 0.2 版本、0.3.0-rc.5 起的 0.3 版本，或 0.4.0-rc.1 起的 0.4 版本
 - Node.js 22 或更高
-- 远端 Linux 或 macOS，只需 `sshd`，那边不用装任何东西
+- 远端 Linux 或 macOS，需启用 `sshd`。DSH 0.3 和 0.4 的文件面板按名称搜索还需要 SSH 主机上有 `rg`。
 - 密钥（路径或 ssh-agent）或口令
 - 需要跳板时，支持 `ProxyJump` / `ProxyCommand`
 
@@ -75,7 +75,7 @@ dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SS
 ### 从 GitHub
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 ### 从本地 checkout
@@ -104,12 +104,12 @@ dsh plugin --profile desktop remove dsh-ssh-toolkit
 插件只更新从本仓库的版本标签或完整提交号安装的副本。DSH 插件管理器负责安装和兼容性检查，
 不改 SSH 主机配置。安装失败时会核对原版本，必要时尝试恢复。若自动恢复失败，请在插件页重装原版本。
 
-**从 1.4.12 或更旧版本升级**需要手动安装一次。在 DSH 的「插件 → 添加插件」中输入
-`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14`，或运行下面的命令。
+**从 1.4.12 或更旧版本升级**，或当前版本已被 DSH 拦下时，需要手动安装一次。在 DSH 的「插件 → 添加插件」中输入
+`github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0`，或运行下面的命令。
 没有插件管理服务的环境也可以用此方式。
 
 ```bash
-dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.4.14
+dsh plugin --profile desktop add github:MaiwulanjiangMaiming/Deepseek-harness-SSH-toolkit#v1.5.0
 ```
 
 如果 profile 拒绝覆盖已安装的版本，先移除再加新的。
